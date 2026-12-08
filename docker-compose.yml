@@ -1,0 +1,39 @@
+# Each company runs in its own container with its own data volume: a real trust boundary.
+#   docker compose up --build      then open http://localhost:8501
+services:
+  supplier:
+    build: .
+    command: python -m supplier.main
+    env_file: [{path: .env, required: false}]
+    environment:
+      SUPPLIER_HOST: 0.0.0.0
+      SUPPLIER_URL: http://supplier:8002
+      BUYER_URL: http://buyer:8001
+      DATA_DIR: /data
+    volumes: [supplier-data:/data]
+    ports: ["8002:8002"]
+
+  buyer:
+    build: .
+    command: python -m buyer.main
+    env_file: [{path: .env, required: false}]
+    environment:
+      BUYER_HOST: 0.0.0.0
+      BUYER_URL: http://buyer:8001
+      SUPPLIER_URL: http://supplier:8002
+      DATA_DIR: /data
+    volumes: [buyer-data:/data]
+    ports: ["8001:8001"]
+
+  dashboard:
+    build: .
+    command: streamlit run dashboard/app.py --server.address 0.0.0.0 --server.headless true
+    environment:
+      BUYER_URL: http://buyer:8001
+      SUPPLIER_URL: http://supplier:8002
+    ports: ["8501:8501"]
+    depends_on: [buyer, supplier]
+
+volumes:
+  buyer-data:
+  supplier-data:

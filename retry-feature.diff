@@ -1,0 +1,656 @@
+--- a/common/a2a_kit.py
++++ b/common/a2a_kit.py
+@@ -30,6 +30,7 @@
+     AgentProvider,
+     AgentSkill,
+     APIKeySecurityScheme,
++    GetTaskRequest,
+     Role,
+     SecurityRequirement,
+     SecurityScheme,
+@@ -186,6 +187,23 @@
+     return reply
+ 
+ 
++async def fetch_task(base_url: str, partner_key: str, task_id: str) -> Reply:
++    """Ask the partner where one of our tasks stands, without sending it a new message."""
++    card = await fetch_card(base_url)
++    http = httpx.AsyncClient(headers={KEY_HEADER: partner_key}, timeout=60)
++    client = await create_client(agent=card, client_config=ClientConfig(streaming=True, httpx_client=http))
++    try:
++        task = await client.get_task(GetTaskRequest(id=task_id))
++    finally:
++        await client.close()
++        await http.aclose()
++    reply = Reply(task_id=task.id, context_id=task.context_id, state=TaskState.Name(task.status.state))
++    for art in task.artifacts:
++        parts = get_data_parts(art.parts)
++        reply.artifacts[art.name] = parts[0] if parts else get_text_parts(art.parts)
++    return reply
++
++
+ def first_data(parts) -> dict:
+     found = get_data_parts(parts)
+     return found[0] if found and isinstance(found[0], dict) else {}
+--- a/buyer/agent.py
++++ b/buyer/agent.py
+@@ -19,7 +19,7 @@
+ from buyer import db, policy
+ from common import a2a_kit, config, llm
+ from common.mcp_tools import MCPTools
+-from common.store import Audit
++from common.store import Audit, now
+ 
+ log = logging.getLogger("buyer")
+ 
+@@ -38,6 +38,21 @@
+ ]
+ 
+ 
++def _decision(action: str, decided_by: str, message: dict, why: str = "") -> dict:
++    """A decision that still has to reach the supplier. Saved as-is if the supplier is unreachable."""
++    return {"action": action, "decided_by": decided_by, "decided_at": now(), "why": why, "message": message}
++
++
++def _same_outcome(action: str, reply: a2a_kit.Reply) -> bool:
++    """Did the supplier's finished task end the way this decision would have ended it?"""
++    done = reply.artifacts.get("resolution", {}).get("action")
++    if action == "accept":
++        return done in ("credit_note", "void_invoice", "none")
++    if action == "withdraw":
++        return done is None
++    return done == "escalated"  # escalate, reject
++
++
+ class Buyer:
+     """Everything the buyer company runs: audit trail, MCP connection to its ERP, and the negotiation logic."""
+ 
+@@ -64,8 +79,9 @@
+             if kind == "retry":
+                 step = "retrying"
+                 if info["final"]:
+-                    # Only a failed dispute_open or counter is escalated by the caller.
+-                    step = "giving up and escalating" if data["kind"] in ("dispute_open", "counter") else "giving up"
++                    # A failed dispute_open or counter is escalated; anything else is saved for a retry.
++                    step = ("giving up and escalating" if data["kind"] in ("dispute_open", "counter")
++                            else "giving up and saving the message for retry")
+                 self.audit("a2a-out", f"supplier unreachable, {step}", info)
+                 say(f"Supplier agent not reachable (attempt {info['attempt']}), {step}...")
+ 
+@@ -173,51 +189,130 @@
+                     continue
+ 
+                 if decision["action"] == "withdraw":
+-                    await self.send_to_supplier({"kind": "withdraw", "note": decision["why"]},
+-                                                reply.task_id, reply.context_id, say)
+-                    await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
+-                        "status": "withdrawn", "outcome": {"why": decision["why"]}})
+-                    await self.erp.call("set_invoice_status", invoice_number=inv["invoice_number"],
+-                                        status="approved_for_payment", note=decision["why"])
+-                    return {"decision": "approved_for_payment", "why": decision["why"], "rounds": rounds}
++                    return await self.deliver(dispute_id, _decision(
++                        "withdraw", "agent", {"kind": "withdraw", "note": decision["why"]}, decision["why"]), say)
+ 
+                 # escalate
+-                await self.send_to_supplier({"kind": "escalate", "reason": decision["why"]},
+-                                            reply.task_id, reply.context_id, say)
+-                await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
+-                    "status": "escalated", "outcome": {"why": decision["why"]}})
+-                await self.erp.call("set_invoice_status", invoice_number=inv["invoice_number"], status="on_hold",
+-                                    note="Escalated to people on both sides: " + decision["why"])
+-                say(f"Escalated to people: {decision['why']}")
+-                return {"decision": "escalated", "why": decision["why"], "rounds": rounds}
++                return await self.deliver(dispute_id, _decision(
++                    "escalate", "agent", {"kind": "escalate", "reason": decision["why"]}, decision["why"]), say)
+ 
+     async def finalize(self, dispute_id: str, approved_by: str, say=lambda _m: None) -> dict:
+         """Tell the supplier we accept its last proposal; it issues the credit note or voids the invoice."""
+-        d = await self.erp.call("get_dispute", dispute_id=dispute_id)
+-        reply = await self.send_to_supplier({"kind": "accept_proposal", "approved_by": approved_by},
+-                                            d["a2a_task_id"], d["a2a_context_id"], say)
+-        res = reply.artifacts.get("resolution", {})
+-        inv_no = d["invoice_number"]
+-        if res.get("action") == "void_invoice":
+-            status, note = "rejected_duplicate", f"Supplier voided {inv_no} as a duplicate."
+-        else:
+-            status, note = "approved_for_payment", (f"Pay net of credit note {res.get('cn_number')} "
+-                                                     f"(INR {res.get('amount', 0):,.2f}).")
+-        await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
+-            "status": "resolved", "agreed_amount": res.get("amount", 0), "outcome": {**res, "approved_by": approved_by}})
+-        await self.erp.call("set_invoice_status", invoice_number=inv_no, status=status, note=note)
+-        self.audit("agent", f"dispute {dispute_id} resolved", {"resolution": res, "approved_by": approved_by})
+-        say(f"Resolved: {note}")
+-        return {"decision": "resolved", "resolution": res, "invoice_status": status, "rounds": d["rounds"]}
++        return await self.deliver(dispute_id, _decision(
++            "accept", approved_by, {"kind": "accept_proposal", "approved_by": approved_by}), say)
+ 
+     async def reject_by_human(self, dispute_id: str, who: str) -> dict:
++        why = f"Proposal rejected by approver {who}."
++        return await self.deliver(dispute_id, _decision("reject", who, {"kind": "escalate", "reason": why}, why),
++                                  lambda _m: None)
++
++    # ------------------------------------------------------------------ people's clicks
++    # Each returns None if the dispute is not in the right state. The lock stops a double click
++    # from sending the same decision twice.
++    async def approve(self, dispute_id: str, who: str) -> dict | None:
++        async with self.locks.setdefault(dispute_id, asyncio.Lock()):
++            d = await self.erp.call("get_dispute", dispute_id=dispute_id)
++            if not d.get("found") or d["status"] != "pending_approval":
++                return None
++            self.audit("human", f"{who} approved {dispute_id}", {"amount": d["agreed_amount"]})
++            return await self.finalize(dispute_id, approved_by=who)
++
++    async def reject(self, dispute_id: str, who: str) -> dict | None:
++        async with self.locks.setdefault(dispute_id, asyncio.Lock()):
++            d = await self.erp.call("get_dispute", dispute_id=dispute_id)
++            if not d.get("found") or d["status"] != "pending_approval":
++                return None
++            self.audit("human", f"{who} rejected {dispute_id}", {})
++            return await self.reject_by_human(dispute_id, who)
++
++    async def retry(self, dispute_id: str, who: str) -> dict | None:
++        async with self.locks.setdefault(dispute_id, asyncio.Lock()):
++            d = await self.erp.call("get_dispute", dispute_id=dispute_id)
++            if not d.get("found") or d["status"] != "supplier_unreachable" or not d.get("pending_message"):
++                return None
++            pending = d["pending_message"]
++            self.audit("human", f"{who} retried {dispute_id}", {"pending": pending})
++            return await self.deliver(dispute_id, pending, lambda _m: None)
++
++    # ------------------------------------------------------------------ delivering a decision
++    async def deliver(self, dispute_id: str, pending: dict, say) -> dict:
++        """Send a decision to the supplier and book the result, or save it if the supplier is unreachable."""
+         d = await self.erp.call("get_dispute", dispute_id=dispute_id)
+-        await self.send_to_supplier({"kind": "escalate", "reason": f"Proposal rejected by approver {who}."},
+-                                    d["a2a_task_id"], d["a2a_context_id"], lambda _m: None)
++        try:
++            reply = None
++            if d["status"] == "supplier_unreachable":
++                reply = await self._already_done(d, pending["action"])
++            if reply is None:
++                reply = await self.send_to_supplier(pending["message"], d["a2a_task_id"], d["a2a_context_id"], say)
++                if reply.state != "TASK_STATE_COMPLETED":
++                    raise ConnectionError(f"supplier did not complete the task: {reply.state}")
++        except ConnectionError as exc:
++            return await self._save_for_retry(dispute_id, d, pending, str(exc), say)
++        return await self._apply(dispute_id, d, pending, reply, say)
++
++    async def _already_done(self, d: dict, action: str) -> a2a_kit.Reply | None:
++        """The supplier may have acted on an earlier send whose answer never reached us. If so, use that
++        answer: sending again would be refused, and must not produce a second credit note."""
++        try:
++            reply = await a2a_kit.fetch_task(config.SUPPLIER_URL, config.SUPPLIER_PARTNER_KEY, d["a2a_task_id"])
++        except Exception:
++            return None  # still unreachable; the normal send makes its 3 attempts
++        reply.artifacts = a2a_kit.num(reply.artifacts)
++        if reply.state != "TASK_STATE_COMPLETED" or not _same_outcome(action, reply):
++            return None
++        self.audit("a2a-in", "supplier had already completed this task, not re-sending",
++                   {"task_id": reply.task_id, "artifacts": reply.artifacts})
++        return reply
++
++    async def _save_for_retry(self, dispute_id: str, d: dict, pending: dict, error: str, say) -> dict:
++        who, action = pending["decided_by"], pending["action"]
+         await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
+-            "status": "rejected_by_approver", "outcome": {"rejected_by": who}})
++            "status": "supplier_unreachable", "pending_message": pending,
++            "outcome": {"why": "supplier agent unreachable", "error": error}})
+         await self.erp.call("set_invoice_status", invoice_number=d["invoice_number"], status="on_hold",
+-                            note=f"Approver {who} rejected the proposed settlement.")
++                            note=f"Supplier agent unreachable. Decision '{action}' by {who} is saved; retry to send it.")
++        self.audit("agent" if who.startswith("agent") else "human",
++                   f"decision '{action}' by {who} saved, supplier unreachable",
++                   {"dispute": dispute_id, "decided_by": who, "decision": action,
++                    "decided_at": pending["decided_at"], "message": pending["message"], "error": error})
++        say("Supplier agent unreachable after 3 attempts. Decision saved; retry from the dashboard.")
++        return {"decision": "supplier_unreachable", "pending_action": action, "rounds": d["rounds"]}
++
++    async def _apply(self, dispute_id: str, d: dict, pending: dict, reply: a2a_kit.Reply, say) -> dict:
++        """The supplier has the decision: update our dispute and invoice."""
++        action, who, why = pending["action"], pending["decided_by"], pending["why"]
++        inv_no = d["invoice_number"]
++
++        async def book(dispute: dict, status: str, note: str) -> None:
++            await self.erp.call("upsert_dispute", dispute_id=dispute_id,
++                                fields={**dispute, "pending_message": None})
++            await self.erp.call("set_invoice_status", invoice_number=inv_no, status=status, note=note)
++
++        if action == "accept":
++            res = reply.artifacts.get("resolution", {})
++            if res.get("action") == "void_invoice":
++                status, note = "rejected_duplicate", f"Supplier voided {inv_no} as a duplicate."
++            else:
++                status, note = "approved_for_payment", (f"Pay net of credit note {res.get('cn_number')} "
++                                                         f"(INR {res.get('amount', 0):,.2f}).")
++            await book({"status": "resolved", "agreed_amount": res.get("amount", 0),
++                        "outcome": {**res, "approved_by": who}}, status, note)
++            self.audit("agent", f"dispute {dispute_id} resolved", {"resolution": res, "approved_by": who})
++            say(f"Resolved: {note}")
++            return {"decision": "resolved", "resolution": res, "invoice_status": status, "rounds": d["rounds"]}
++
++        if action == "withdraw":
++            await book({"status": "withdrawn", "outcome": {"why": why}}, "approved_for_payment", why)
++            return {"decision": "approved_for_payment", "why": why, "rounds": d["rounds"]}
++
++        if action == "escalate":
++            await book({"status": "escalated", "outcome": {"why": why}}, "on_hold",
++                       "Escalated to people on both sides: " + why)
++            say(f"Escalated to people: {why}")
++            return {"decision": "escalated", "why": why, "rounds": d["rounds"]}
++
++        await book({"status": "rejected_by_approver", "outcome": {"rejected_by": who}}, "on_hold",
++                   f"Approver {who} rejected the proposed settlement.")
+         return {"decision": "rejected_by_approver"}
+ 
+     async def _unreachable(self, dispute_id: str, inv: dict, error: str, say) -> dict:
+--- a/buyer/main.py
++++ b/buyer/main.py
+@@ -42,7 +42,7 @@
+         i["lines"] = json.loads(i["lines"] or "[]")
+         i["match_result"] = json.loads(i["match_result"]) if i["match_result"] else None
+     for d in disputes:
+-        for k in ("last_proposal", "outcome"):
++        for k in ("last_proposal", "outcome", "pending_message"):
+             d[k] = json.loads(d[k]) if d[k] else None
+     return JSONResponse({
+         "company": db.COMPANY, "invoices": invoices, "disputes": disputes, "purchase_orders": pos,
+@@ -53,26 +53,28 @@
+ 
+ 
+ async def approve(request: Request) -> JSONResponse:
+-    dispute_id = request.path_params["dispute_id"]
+     who = (await _body(request)).get("approver", "finance.manager")
+-    d = await buyer.erp.call("get_dispute", dispute_id=dispute_id)
+-    if not d.get("found") or d["status"] != "pending_approval":
+-        return JSONResponse({"error": "dispute is not waiting for approval"}, status_code=409)
+-    buyer.audit("human", f"{who} approved {dispute_id}", {"amount": d["agreed_amount"]})
+-    try:
+-        return JSONResponse(await buyer.finalize(dispute_id, approved_by=who))
+-    except ConnectionError as exc:
+-        return JSONResponse({"error": str(exc)}, status_code=502)
++    result = await buyer.approve(request.path_params["dispute_id"], who)
++    return _decided(result, "dispute is not waiting for approval")
+ 
+ 
+ async def reject(request: Request) -> JSONResponse:
+-    dispute_id = request.path_params["dispute_id"]
+     who = (await _body(request)).get("approver", "finance.manager")
+-    d = await buyer.erp.call("get_dispute", dispute_id=dispute_id)
+-    if not d.get("found") or d["status"] != "pending_approval":
+-        return JSONResponse({"error": "dispute is not waiting for approval"}, status_code=409)
+-    buyer.audit("human", f"{who} rejected {dispute_id}", {})
+-    return JSONResponse(await buyer.reject_by_human(dispute_id, who))
++    result = await buyer.reject(request.path_params["dispute_id"], who)
++    return _decided(result, "dispute is not waiting for approval")
++
++
++async def retry(request: Request) -> JSONResponse:
++    who = (await _body(request)).get("approver", "finance.manager")
++    result = await buyer.retry(request.path_params["dispute_id"], who)
++    return _decided(result, "dispute has no saved message to retry")
++
++
++def _decided(result: dict | None, conflict: str) -> JSONResponse:
++    if result is None:
++        return JSONResponse({"error": conflict}, status_code=409)
++    # 202: the decision is saved but the supplier does not have it yet.
++    return JSONResponse(result, status_code=202 if result["decision"] == "supplier_unreachable" else 200)
+ 
+ 
+ async def set_offline(request: Request) -> JSONResponse:
+@@ -110,6 +112,7 @@
+         Route("/ops/state", state),
+         Route("/ops/disputes/{dispute_id}/approve", approve, methods=["POST"]),
+         Route("/ops/disputes/{dispute_id}/reject", reject, methods=["POST"]),
++        Route("/ops/disputes/{dispute_id}/retry", retry, methods=["POST"]),
+         Route("/ops/offline", set_offline, methods=["POST"]),
+         Route("/ops/reset", reset, methods=["POST"]),
+     ],
+--- a/buyer/db.py
++++ b/buyer/db.py
+@@ -28,7 +28,7 @@
+   dispute_id TEXT PRIMARY KEY, invoice_number TEXT, type TEXT, status TEXT,
+   claim_amount REAL, agreed_amount REAL, rounds INTEGER DEFAULT 0,
+   a2a_task_id TEXT, a2a_context_id TEXT, last_proposal TEXT, outcome TEXT,
+-  approver_summary TEXT, created_at TEXT, updated_at TEXT
++  approver_summary TEXT, created_at TEXT, updated_at TEXT, pending_message TEXT
+ );
+ """
+ 
+@@ -70,6 +70,10 @@
+ def ensure() -> None:
+     conn = connect(DB_PATH)
+     exists = conn.execute("SELECT name FROM sqlite_master WHERE name='purchase_orders'").fetchone()
++    # Databases created before the retry feature lack this column.
++    if exists and "pending_message" not in [c[1] for c in conn.execute("PRAGMA table_info(disputes)")]:
++        conn.execute("ALTER TABLE disputes ADD COLUMN pending_message TEXT")
++        conn.commit()
+     conn.close()
+     if not exists:
+         reset()
+--- a/buyer/erp_mcp_server.py
++++ b/buyer/erp_mcp_server.py
+@@ -85,7 +85,7 @@
+ def upsert_dispute(dispute_id: str, fields: dict) -> dict:
+     """Create or update a dispute record (status, rounds, A2A task id, proposals, outcome)."""
+     allowed = {"invoice_number", "type", "status", "claim_amount", "agreed_amount", "rounds", "a2a_task_id",
+-               "a2a_context_id", "last_proposal", "outcome", "approver_summary"}
++               "a2a_context_id", "last_proposal", "outcome", "approver_summary", "pending_message"}
+     data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in fields.items() if k in allowed}
+     if not row(conn, "SELECT dispute_id FROM disputes WHERE dispute_id=?", dispute_id):
+         conn.execute("INSERT INTO disputes (dispute_id, created_at, updated_at) VALUES (?,?,?)", (dispute_id, now(), now()))
+@@ -101,7 +101,7 @@
+     d = row(conn, "SELECT * FROM disputes WHERE dispute_id=?", dispute_id)
+     if not d:
+         return {"found": False}
+-    for key in ("last_proposal", "outcome"):
++    for key in ("last_proposal", "outcome", "pending_message"):
+         if d.get(key):
+             d[key] = json.loads(d[key])
+     return {"found": True, **d}
+--- a/supplier/billing_mcp_server.py
++++ b/supplier/billing_mcp_server.py
+@@ -76,7 +76,10 @@
+ 
+ @mcp.tool()
+ def issue_credit_note(invoice_number: str, amount: float, reason: str) -> dict:
+-    """Issue a credit note against one of our invoices."""
++    """Issue a credit note against one of our invoices. Asking again for the same reason returns the same note."""
++    existing = row(conn, "SELECT * FROM credit_notes WHERE invoice_number=? AND reason=?", invoice_number, reason)
++    if existing:
++        return {"cn_number": existing["cn_number"], "invoice_number": invoice_number, "amount": existing["amount"]}
+     n = conn.execute("SELECT COUNT(*) FROM credit_notes").fetchone()[0]
+     cn = f"CN-{7001 + n}"
+     conn.execute("INSERT INTO credit_notes VALUES (?,?,?,?,?)", (cn, invoice_number, amount, reason, now()))
+--- a/dashboard/app.py
++++ b/dashboard/app.py
+@@ -60,6 +60,7 @@
+     if st.button("Reset demo data", width="stretch"):
+         post(f"{B}/ops/reset"), post(f"{S}/ops/reset")
+         st.session_state.pop("last", None)
++        st.session_state.pop("flash", None)
+         st.rerun()
+     if st.button("Refresh", width="stretch"):
+         st.rerun()
+@@ -96,9 +97,26 @@
+             st.markdown(f"- {line}")
+ 
+ # ------------------------------------------------------------------ step 2: approvals
++def decide(dispute_id: str, action: str) -> None:
++    """Approve, reject or retry, and remember what to tell the user after the page reloads."""
++    out = post(f"{B}/ops/disputes/{dispute_id}/{action}", {"approver": "finance.manager"})
++    if out.get("decision") == "supplier_unreachable":
++        st.session_state["flash"] = (st.warning, f"{dispute_id}: the supplier agent is unreachable. "
++                                                 "Your decision is saved; press Retry once the supplier is back.")
++    elif "error" in out:
++        st.session_state["flash"] = (st.error, f"{dispute_id}: {out['error']}")
++    else:
++        st.session_state["flash"] = (st.success, f"{dispute_id} → {out.get('decision')}")
++    st.rerun()
++
++
+ pending = [d for d in buyer["disputes"] if d["status"] == "pending_approval"]
++stuck = [d for d in buyer["disputes"] if d["status"] == "supplier_unreachable"]
+ st.subheader("2 · Human approval queue (buyer)")
+-if not pending:
++if "flash" in st.session_state:
++    box, text = st.session_state.pop("flash")
++    box(text)
++if not pending and not stuck:
+     st.caption("Nothing waiting. Credits above the limit appear here.")
+ for d in pending:
+     with st.container(border=True):
+@@ -107,11 +125,18 @@
+         st.write(d["approver_summary"])
+         a, r, _ = st.columns([1, 1, 4])
+         if a.button("Approve", key=f"ap-{d['dispute_id']}", type="primary"):
+-            post(f"{B}/ops/disputes/{d['dispute_id']}/approve", {"approver": "finance.manager"})
+-            st.rerun()
++            decide(d["dispute_id"], "approve")
+         if r.button("Reject", key=f"rj-{d['dispute_id']}"):
+-            post(f"{B}/ops/disputes/{d['dispute_id']}/reject", {"approver": "finance.manager"})
+-            st.rerun()
++            decide(d["dispute_id"], "reject")
++
++for d in stuck:
++    p = d["pending_message"]
++    with st.container(border=True):
++        st.markdown(f"⚠️ **{d['dispute_id']}** on {d['invoice_number']} · **not yet sent to the supplier**")
++        st.write(f"Decision '{p['action']}' by {p['decided_by']} at {p['decided_at']} is saved. "
++                 "The supplier agent was unreachable.")
++        if st.button("Retry", key=f"rt-{d['dispute_id']}", type="primary"):
++            decide(d["dispute_id"], "retry")
+ 
+ # ------------------------------------------------------------------ step 3: both companies side by side
+ st.subheader("3 · Each company's own view")
+--- a/README.md
++++ b/README.md
+@@ -90,6 +90,10 @@
+ supplier's side. The **A2A messages** tab shows the conversation from both companies' audit trails.
+ **Reset demo data** in the sidebar starts over.
+ 
++If the supplier is unreachable while the buyer is accepting, withdrawing, escalating or rejecting, the
++decision is saved (dispute status `supplier_unreachable`). Press **Retry** in the dashboard, or
++`POST /ops/disputes/{id}/retry` on the buyer, once the supplier is back.
++
+ Try the trust boundary yourself: calling the A2A endpoint without the partner key fails.
+ ```bash
+ curl -X POST http://127.0.0.1:8002/a2a -d "{}"          # → 401 unknown partner
+--- /dev/null
++++ b/tests/test_retry.py
+@@ -0,0 +1,215 @@
++"""Supplier outages while a decision is on its way: nothing is lost, and Retry finishes the job.
++
++The first tests run both real agents on spare ports with a temporary data folder. The last one drives
++the buyer's negotiation directly, to cover the decisions the agent takes by itself.
++"""
++import asyncio
++import os
++import socket
++import subprocess
++import sys
++import time
++
++import httpx
++import pytest
++
++from buyer import db, policy
++from buyer.agent import Buyer
++from common import a2a_kit, config
++
++APPROVER = {"approver": "priya.finance"}
++
++
++def free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@pytest.fixture(scope="module")
++def agents(tmp_path_factory):
++    bp, sp = free_port(), free_port()
++    env = {**os.environ,
++           "DATA_DIR": str(tmp_path_factory.mktemp("data")),
++           "BUYER_HOST": "127.0.0.1", "BUYER_PORT": str(bp), "BUYER_URL": f"http://127.0.0.1:{bp}",
++           "SUPPLIER_HOST": "127.0.0.1", "SUPPLIER_PORT": str(sp), "SUPPLIER_URL": f"http://127.0.0.1:{sp}",
++           "BUYER_PARTNER_KEY": "test-buyer-key", "SUPPLIER_PARTNER_KEY": "test-supplier-key",
++           "AUTO_APPROVE_LIMIT": "10000", "MAX_ROUNDS": "3",
++           "GEMINI_API_KEY": "", "GROQ_API_KEY": ""}  # empty values override .env: no LLM calls from tests
++    procs = [subprocess.Popen([sys.executable, "-m", module], cwd=config.ROOT, env=env,
++                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++             for module in ("supplier.main", "buyer.main")]
++    urls = {"buyer": env["BUYER_URL"], "supplier": env["SUPPLIER_URL"], "key": env["SUPPLIER_PARTNER_KEY"]}
++    try:
++        for url in (urls["supplier"], urls["buyer"]):
++            end = time.time() + 40
++            while True:
++                try:
++                    httpx.get(url + "/.well-known/agent-card.json", timeout=2).raise_for_status()
++                    break
++                except httpx.HTTPError:
++                    assert time.time() < end, f"agent at {url} did not start"
++                    time.sleep(0.3)
++        yield urls
++    finally:
++        for p in procs:
++            p.terminate()
++        for p in procs:
++            p.wait(timeout=10)
++
++
++def post(url: str, body: dict | None = None) -> httpx.Response:
++    return httpx.post(url, json=body or {}, timeout=60)
++
++
++def outage(agents, on: bool) -> None:
++    post(f"{agents['supplier']}/ops/offline", {"on": on})
++
++
++def pending_inv_1003(agents) -> str:
++    """Fresh data, then INV-1003 up to the point where it waits for a person."""
++    post(f"{agents['buyer']}/ops/reset")
++    post(f"{agents['supplier']}/ops/reset")
++    result = post(f"{agents['supplier']}/ops/invoices/INV-1003/send").json()["result"]
++    assert result["decision"] == "pending_approval"
++    return result["dispute_id"]
++
++
++def look(agents, dispute_id: str):
++    buyer = httpx.get(f"{agents['buyer']}/ops/state").json()
++    supplier = httpx.get(f"{agents['supplier']}/ops/state").json()
++    dispute = next(d for d in buyer["disputes"] if d["dispute_id"] == dispute_id)
++    invoice = next(i for i in buyer["invoices"] if i["invoice_number"] == dispute["invoice_number"])
++    return dispute, invoice, supplier["credit_notes"], buyer["audit"]
++
++
++def act(agents, dispute_id: str, action: str) -> httpx.Response:
++    return post(f"{agents['buyer']}/ops/disputes/{dispute_id}/{action}", APPROVER)
++
++
++def test_outage_at_approval_then_retry_completes(agents):
++    dsp = pending_inv_1003(agents)
++    outage(agents, True)
++    r = act(agents, dsp, "approve")
++    assert r.status_code == 202 and r.json()["decision"] == "supplier_unreachable"
++
++    dispute, invoice, notes, audit = look(agents, dsp)
++    assert dispute["status"] == "supplier_unreachable" and invoice["status"] == "on_hold"
++    assert dispute["pending_message"]["message"] == {"kind": "accept_proposal", "approved_by": "priya.finance"}
++    assert notes == []
++    saved = next(e for e in audit if "saved, supplier unreachable" in e["event"])
++    assert saved["actor"] == "human" and saved["ts"]
++    assert saved["detail"]["decided_by"] == "priya.finance" and saved["detail"]["decision"] == "accept"
++    assert saved["detail"]["decided_at"]
++
++    outage(agents, False)
++    r = act(agents, dsp, "retry")
++    assert r.status_code == 200 and r.json()["decision"] == "resolved"
++    dispute, invoice, notes, _ = look(agents, dsp)
++    assert dispute["status"] == "resolved" and dispute["pending_message"] is None
++    assert dispute["outcome"]["approved_by"] == "priya.finance"
++    assert invoice["status"] == "approved_for_payment"
++    assert [n["amount"] for n in notes] == [15000]
++
++
++def test_outage_persists_dispute_stays_recoverable(agents):
++    dsp = pending_inv_1003(agents)
++    outage(agents, True)
++    act(agents, dsp, "approve")
++    first = look(agents, dsp)[0]["pending_message"]
++
++    for _ in range(2):
++        r = act(agents, dsp, "retry")
++        assert r.status_code == 202
++        dispute, invoice, notes, _ = look(agents, dsp)
++        assert dispute["status"] == "supplier_unreachable" and invoice["status"] == "on_hold"
++        assert dispute["pending_message"] == first  # same decision, same original time
++        assert notes == []
++    # The saved decision cannot be overwritten by another click.
++    assert act(agents, dsp, "approve").status_code == 409
++    assert act(agents, dsp, "reject").status_code == 409
++
++    outage(agents, False)
++    assert act(agents, dsp, "retry").json()["decision"] == "resolved"
++
++
++def test_no_duplicate_credit_note_after_retry(agents):
++    dsp = pending_inv_1003(agents)
++    dispute = look(agents, dsp)[0]
++    # The supplier receives the acceptance and issues the credit note, but the buyer never hears back.
++    asyncio.run(a2a_kit.send(agents["supplier"], agents["key"], {"kind": "accept_proposal", "approved_by": "x"},
++                             task_id=dispute["a2a_task_id"], context_id=dispute["a2a_context_id"]))
++    assert len(look(agents, dsp)[2]) == 1
++
++    assert act(agents, dsp, "approve").status_code == 202  # a finished task refuses another message
++    r = act(agents, dsp, "retry")
++    assert r.status_code == 200 and r.json()["decision"] == "resolved"
++    dispute, invoice, notes, _ = look(agents, dsp)
++    assert len(notes) == 1 and r.json()["resolution"]["cn_number"] == notes[0]["cn_number"]
++    assert invoice["status"] == "approved_for_payment"
++    assert act(agents, dsp, "retry").status_code == 409
++    assert len(look(agents, dsp)[2]) == 1
++
++
++def test_outage_at_rejection_then_retry(agents):
++    dsp = pending_inv_1003(agents)
++    outage(agents, True)
++    assert act(agents, dsp, "reject").status_code == 202
++    assert look(agents, dsp)[0]["pending_message"]["action"] == "reject"
++    outage(agents, False)
++    assert act(agents, dsp, "retry").json()["decision"] == "rejected_by_approver"
++    dispute, invoice, notes, _ = look(agents, dsp)
++    assert dispute["status"] == "rejected_by_approver" and invoice["status"] == "on_hold" and notes == []
++
++
++@pytest.mark.parametrize("action", ["accept", "withdraw", "escalate"])
++def test_agent_decision_is_saved_then_retried(action, tmp_path, monkeypatch):
++    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "buyer.db"))
++    monkeypatch.setattr(config, "GEMINI_API_KEY", "")  # no LLM calls from tests
++    monkeypatch.setattr(config, "GROQ_API_KEY", "")
++    monkeypatch.setattr(policy, "respond_to_proposal",
++                        lambda *_a: {"action": action, "why": "test", "amount": 100})
++
++    up = False
++    resolution = {"accept": {"action": "credit_note", "amount": 100, "cn_number": "CN-T"},
++                  "escalate": {"action": "escalated"}}.get(action)
++
++    async def fake_supplier(self, data, task_id, context_id, say):
++        if data["kind"] == "dispute_open":
++            return a2a_kit.Reply(task_id="t1", context_id="c1", artifacts={"proposal": {}})
++        if not up:
++            raise ConnectionError("down")
++        return a2a_kit.Reply(task_id="t1", context_id="c1", state="TASK_STATE_COMPLETED",
++                             artifacts={"resolution": resolution} if resolution else {})
++
++    async def no_task_yet(*_a):
++        raise ConnectionError("not finished")
++
++    monkeypatch.setattr(Buyer, "send_to_supplier", fake_supplier)
++    monkeypatch.setattr(a2a_kit, "fetch_task", no_task_yet)
++
++    async def run():
++        nonlocal up
++        buyer = Buyer()
++        await buyer.erp.start()
++        try:
++            result = await buyer.handle_invoice({
++                "invoice_number": "INV-T", "po_number": "PO-5002", "invoice_date": "2026-11-15",
++                "lines": [{"sku": "SKU-200", "qty": 150, "unit_price": 320.0}], "total": 48000}, lambda _m: None)
++            held = await buyer.erp.call("get_dispute", dispute_id=result["dispute_id"])
++            up = True
++            retried = await buyer.retry(result["dispute_id"], "priya.finance")
++            return result, held, retried, await buyer.erp.call("get_dispute", dispute_id=result["dispute_id"])
++        finally:
++            await buyer.erp.stop()
++
++    result, dispute, retried, after = asyncio.run(run())
++    assert result["decision"] == "supplier_unreachable"
++    assert dispute["status"] == "supplier_unreachable"
++    assert dispute["pending_message"]["action"] == action
++    assert dispute["pending_message"]["decided_by"].startswith("agent")
++
++    expected = {"accept": ("resolved", "resolved"), "withdraw": ("approved_for_payment", "withdrawn"),
++                "escalate": ("escalated", "escalated")}[action]
++    assert (retried["decision"], after["status"]) == expected
++    assert after["pending_message"] is None
