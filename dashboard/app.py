@@ -15,22 +15,27 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from common import config  # noqa: E402
+from common import config, net  # noqa: E402
 
 B, S = config.BUYER_URL, config.SUPPLIER_URL
+# Sent to each company's /ops endpoints. The agents record approvals under the name that owns this token.
+HEADERS = {"Authorization": f"Bearer {config.OPS_TOKEN}"} if config.OPS_TOKEN else {}
 st.set_page_config(page_title="Procure-to-Pay A2A", layout="wide")
 
 
 def get(url: str) -> dict | None:
     try:
-        return httpx.get(url, timeout=10).json()
+        r = httpx.get(url, headers=HEADERS, timeout=10, verify=net.ssl_context())
+        if r.status_code == 401:
+            st.error("The agent refused the dashboard's token. Set OPS_TOKEN to one of the OPS_USERS tokens.")
+        return r.json() if r.status_code == 200 else None
     except Exception:
         return None
 
 
 def post(url: str, body: dict | None = None) -> dict:
     try:
-        return httpx.post(url, json=body or {}, timeout=180).json()
+        return httpx.post(url, json=body or {}, headers=HEADERS, timeout=180, verify=net.ssl_context()).json()
     except Exception as exc:
         return {"error": str(exc)}
 
@@ -73,7 +78,7 @@ st.caption("Acme Retail (buyer) and Nova Components (supplier) each run their ow
 st.subheader("1 · Supplier's billing clerk sends an invoice")
 drafts = supplier["invoices"]
 cols = st.columns(len(drafts))
-for col, inv in zip(cols, drafts):
+for col, inv in zip(cols, drafts, strict=True):
     with col:
         st.markdown(f"**{inv['invoice_number']}**  \n{inv['customer_po']} · INR {inv['total']:,.0f}")
         st.caption(inv["status"])

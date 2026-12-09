@@ -4,11 +4,6 @@ The first tests run both real agents on spare ports with a temporary data folder
 the buyer's negotiation directly, to cover the decisions the agent takes by itself.
 """
 import asyncio
-import os
-import socket
-import subprocess
-import sys
-import time
 
 import httpx
 import pytest
@@ -16,50 +11,9 @@ import pytest
 from buyer import db, policy
 from buyer.agent import Buyer
 from common import a2a_kit, config
+from tests.conftest import get, post, reset
 
-APPROVER = {"approver": "priya.finance"}
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-@pytest.fixture(scope="module")
-def agents(tmp_path_factory):
-    bp, sp = free_port(), free_port()
-    env = {**os.environ,
-           "DATA_DIR": str(tmp_path_factory.mktemp("data")),
-           "BUYER_HOST": "127.0.0.1", "BUYER_PORT": str(bp), "BUYER_URL": f"http://127.0.0.1:{bp}",
-           "SUPPLIER_HOST": "127.0.0.1", "SUPPLIER_PORT": str(sp), "SUPPLIER_URL": f"http://127.0.0.1:{sp}",
-           "BUYER_PARTNER_KEY": "test-buyer-key", "SUPPLIER_PARTNER_KEY": "test-supplier-key",
-           "AUTO_APPROVE_LIMIT": "10000", "MAX_ROUNDS": "3",
-           "GEMINI_API_KEY": "", "GROQ_API_KEY": ""}  # empty values override .env: no LLM calls from tests
-    procs = [subprocess.Popen([sys.executable, "-m", module], cwd=config.ROOT, env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-             for module in ("supplier.main", "buyer.main")]
-    urls = {"buyer": env["BUYER_URL"], "supplier": env["SUPPLIER_URL"], "key": env["SUPPLIER_PARTNER_KEY"]}
-    try:
-        for url in (urls["supplier"], urls["buyer"]):
-            end = time.time() + 40
-            while True:
-                try:
-                    httpx.get(url + "/.well-known/agent-card.json", timeout=2).raise_for_status()
-                    break
-                except httpx.HTTPError:
-                    assert time.time() < end, f"agent at {url} did not start"
-                    time.sleep(0.3)
-        yield urls
-    finally:
-        for p in procs:
-            p.terminate()
-        for p in procs:
-            p.wait(timeout=10)
-
-
-def post(url: str, body: dict | None = None) -> httpx.Response:
-    return httpx.post(url, json=body or {}, timeout=60)
+APPROVER = {"approver": "someone.else"}  # ignored: the approver is whoever owns the /ops token
 
 
 def outage(agents, on: bool) -> None:
@@ -68,16 +22,15 @@ def outage(agents, on: bool) -> None:
 
 def pending_inv_1003(agents) -> str:
     """Fresh data, then INV-1003 up to the point where it waits for a person."""
-    post(f"{agents['buyer']}/ops/reset")
-    post(f"{agents['supplier']}/ops/reset")
+    reset(agents)
     result = post(f"{agents['supplier']}/ops/invoices/INV-1003/send").json()["result"]
     assert result["decision"] == "pending_approval"
     return result["dispute_id"]
 
 
 def look(agents, dispute_id: str):
-    buyer = httpx.get(f"{agents['buyer']}/ops/state").json()
-    supplier = httpx.get(f"{agents['supplier']}/ops/state").json()
+    buyer = get(f"{agents['buyer']}/ops/state").json()
+    supplier = get(f"{agents['supplier']}/ops/state").json()
     dispute = next(d for d in buyer["disputes"] if d["dispute_id"] == dispute_id)
     invoice = next(i for i in buyer["invoices"] if i["invoice_number"] == dispute["invoice_number"])
     return dispute, invoice, supplier["credit_notes"], buyer["audit"]
@@ -162,6 +115,10 @@ def test_outage_at_rejection_then_retry(agents):
     assert dispute["status"] == "rejected_by_approver" and invoice["status"] == "on_hold" and notes == []
 
 
+VALID_PROPOSAL = {"round": 1, "position": "reject", "resolution": {"action": "none", "amount": 0},
+                  "reason_code": "invoice_correct", "evidence": [], "note": ""}
+
+
 @pytest.mark.parametrize("action", ["accept", "withdraw", "escalate"])
 def test_agent_decision_is_saved_then_retried(action, tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "buyer.db"))
@@ -176,7 +133,8 @@ def test_agent_decision_is_saved_then_retried(action, tmp_path, monkeypatch):
 
     async def fake_supplier(self, data, task_id, context_id, say):
         if data["kind"] == "dispute_open":
-            return a2a_kit.Reply(task_id="t1", context_id="c1", artifacts={"proposal": {}})
+            return a2a_kit.Reply(task_id="t1", context_id="c1", state="TASK_STATE_INPUT_REQUIRED",
+                                 artifacts={"proposal": VALID_PROPOSAL})
         if not up:
             raise ConnectionError("down")
         return a2a_kit.Reply(task_id="t1", context_id="c1", state="TASK_STATE_COMPLETED",

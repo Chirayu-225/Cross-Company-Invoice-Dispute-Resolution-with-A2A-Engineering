@@ -10,13 +10,14 @@ import time
 
 import httpx
 
-from common import config
+from common import config, net
 
 B, S = config.BUYER_URL, config.SUPPLIER_URL
+HEADERS = {"Authorization": f"Bearer {config.OPS_TOKEN}"} if config.OPS_TOKEN else {}
 
 
 def post(url: str, body: dict | None = None) -> dict:
-    r = httpx.post(url, json=body or {}, timeout=120)
+    r = httpx.post(url, json=body or {}, headers=HEADERS, timeout=120, verify=net.ssl_context())
     return r.json()
 
 
@@ -56,8 +57,8 @@ def main() -> None:
     send("INV-1007", "supplier agent offline -> retries -> escalation")
     post(f"{S}/ops/offline", {"on": False})
 
-    buyer = httpx.get(f"{B}/ops/state").json()
-    supplier = httpx.get(f"{S}/ops/state").json()
+    buyer = httpx.get(f"{B}/ops/state", headers=HEADERS, verify=net.ssl_context()).json()
+    supplier = httpx.get(f"{S}/ops/state", headers=HEADERS, verify=net.ssl_context()).json()
     print("\n=== Buyer invoice ledger")
     for i in buyer["invoices"]:
         print(f"   {i['invoice_number']}  {i['status']:<22} {i['note'] or ''}")
