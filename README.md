@@ -1,6 +1,6 @@
 # Procure-to-Pay A2A: two companies' agents settle invoice disputes
 
-[![ci](https://github.com/Chirayu-225/Cross-Company-Invoice-Dispute-Resolution-with-A2A-Engineering/actions/workflows/ci.yml/badge.svg)](https://github.com/Chirayu-225/Cross-Company-Invoice-Dispute-Resolution-with-A2A-Engineering/actions/workflows/ci.yml)
+[![ci](https://github.com/Chirayu-225/Cross-Company-Invoice-Dispute-Resolution-with-A2A-Engineering/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Chirayu-225/Cross-Company-Invoice-Dispute-Resolution-with-A2A-Engineering/actions)
 
 Two companies, each with its own AI agent, database and MCP server. The supplier's agent sends
 invoices; the buyer's agent checks them against its purchase orders and goods receipts (three-way
@@ -211,15 +211,18 @@ python run_all.py --no-ui
 
 `python -m scripts.benchmark --invoices 200 --concurrency 4`: 200 synthetic invoices across six scenarios
 (60% clean, billing errors, short shipments, proof-of-delivery disputes, late price notices, duplicates),
-sent through both real agents over A2A with no LLM (template notes). Run on 9 December 2026 on one cloud Linux
-VM, Python 3.13; your machine will give different timings, so quote your own run.
+sent through both real agents over A2A with **no LLM calls** (template notes).
+
+**These numbers come from a single local machine, one run, on 9 December 2026:** Windows 11 Home (10.0.26300,
+64-bit), Intel Core i7-11800H (8 cores / 16 threads, 2.3 GHz), 15.7 GB RAM, Python 3.11.9, SQLite backend,
+both agents and the load generator on that one machine. Your timings will differ, so quote your own run.
 
 | Result | Value |
 |---|---|
 | Invoices / errors / outcomes different from their scenario | 200 / 0 / 0 |
-| Throughput | 8.5 invoices per second (23.7 s wall) |
-| Latency p50 / p95 / max | 0.34 s / 1.06 s / 1.39 s |
-| Clean invoice p50 · three-round escalation p50 | 0.26 s · 0.98 s |
+| Throughput | 12.8 invoices per second (15.7 s wall) |
+| Latency p50 / p95 / max | 0.27 s / 0.60 s / 1.26 s |
+| Clean invoice p50 · proof-of-delivery dispute (escalated) p50 | 0.19 s · 0.52 s |
 | Settled with no dispute (touchless) | 60.5% |
 | Credit recovered, all auto-approved within the limit | ₹1,80,779 across 59 settlements |
 | Audit rows written / chains verified | 2,598 buyer + 2,928 supplier / both intact |
