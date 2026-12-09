@@ -5,18 +5,14 @@ Spec: A2A 1.0 (a2a-sdk 1.x). Transport: JSON-RPC 2.0 over HTTP with Server-Sent 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import httpx
-from starlette.applications import Starlette
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette.routing import Route
-
 from a2a.client import A2ACardResolver, ClientConfig, create_client
 from a2a.helpers import get_data_parts, get_text_parts, new_data_message
 from a2a.server.agent_execution import AgentExecutor
@@ -39,6 +35,13 @@ from a2a.types import (
     TaskState,
 )
 from sqlalchemy.ext.asyncio import create_async_engine
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from common import config, net, obs
 
 log = logging.getLogger("a2a_kit")
 
@@ -86,11 +89,59 @@ class PartnerGate(BaseHTTPMiddleware):
         if request.url.path.startswith(A2A_PATH):
             if self.offline():
                 return JSONResponse({"error": "agent offline (simulated outage)"}, status_code=503)
-            if request.headers.get(KEY_HEADER) != self.key:
+            given = request.headers.get(KEY_HEADER, "")
+            if not hmac.compare_digest(given.encode(), self.key.encode()):  # constant time: no timing hints
                 self.audit("a2a-in", "rejected call with missing or wrong partner key",
                            {"client": request.client.host if request.client else None})
                 return JSONResponse({"error": "unknown partner"}, status_code=401)
         return await call_next(request)
+
+
+class OpsGate(BaseHTTPMiddleware):
+    """The /ops endpoints (dashboard, approvals, resets) are for this company's own staff.
+
+    With OPS_USERS set, a call needs "Authorization: Bearer <token>" and the person who owns that token
+    becomes `request.state.ops_user`. Without OPS_USERS the endpoints are open, which startup allows only
+    while the agent listens on 127.0.0.1 (see config.check_startup)."""
+
+    def __init__(self, app, *, users: dict[str, str], audit):
+        super().__init__(app)
+        self.users, self.audit = users, audit
+
+    async def dispatch(self, request: Request, call_next):
+        request.state.ops_user = None
+        if request.url.path.startswith("/ops") and self.users:
+            auth = request.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            who = None
+            for name, secret in self.users.items():  # check every token so timing does not reveal which matched
+                if hmac.compare_digest(token.encode(), secret.encode()):
+                    who = name
+            if who is None:
+                self.audit("human", "rejected /ops call without a valid token",
+                           {"path": request.url.path, "client": request.client.host if request.client else None})
+                return JSONResponse({"error": "sign-in required"}, status_code=401)
+            request.state.ops_user = who
+        return await call_next(request)
+
+
+def ops_identity(request: Request, body: dict) -> tuple[str, bool]:
+    """(who is acting, whether that name is verified). A verified name comes from the caller's token;
+    the request body can name someone only in open local-demo mode, and that name is marked unverified."""
+    user = getattr(request.state, "ops_user", None)
+    if user:
+        return user, True
+    claimed = str(body.get("approver") or "finance.manager")[:64]
+    return claimed, False
+
+
+def demo_only(handler):
+    """Demo controls (reset, simulated outage) answer 404 unless DEMO_MODE is on."""
+    async def wrapped(request: Request):
+        if not config.DEMO_MODE:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return await handler(request)
+    return wrapped
 
 
 def build_app(
@@ -106,6 +157,7 @@ def build_app(
     routes = create_agent_card_routes(card) + create_jsonrpc_routes(handler, A2A_PATH) + extra_routes
     app = Starlette(routes=routes, lifespan=lifespan)
     app.add_middleware(PartnerGate, key=partner_key, offline=offline, audit=audit)
+    app.add_middleware(OpsGate, users=config.OPS_USERS, audit=audit)
     return app
 
 
@@ -125,7 +177,7 @@ class Reply:
 
 
 async def fetch_card(base_url: str) -> AgentCard:
-    async with httpx.AsyncClient(timeout=10) as h:
+    async with httpx.AsyncClient(timeout=10, verify=net.ssl_context()) as h:
         return await A2ACardResolver(httpx_client=h, base_url=base_url).get_agent_card()
 
 
@@ -139,6 +191,8 @@ async def send(
     Discovery happens here: the card is fetched from /.well-known/agent-card.json and the client
     uses the interface it lists. Network errors are retried with backoff; after that the error
     is raised so the caller can escalate."""
+    if obs.trace_id() and "trace_id" not in data:
+        data = {**data, "trace_id": obs.trace_id()}  # the partner logs the same id for this invoice
     last: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -154,7 +208,7 @@ async def send(
 
 async def _send_once(base_url, partner_key, data, task_id, context_id, on_event) -> Reply:
     card = await fetch_card(base_url)
-    http = httpx.AsyncClient(headers={KEY_HEADER: partner_key}, timeout=60)
+    http = httpx.AsyncClient(headers={KEY_HEADER: partner_key}, timeout=60, verify=net.ssl_context())
     client = await create_client(agent=card, client_config=ClientConfig(streaming=True, httpx_client=http))
     reply = Reply(task_id=task_id or "", context_id=context_id or "")
     message = new_data_message(data, role=Role.ROLE_USER, task_id=task_id, context_id=context_id)
@@ -190,7 +244,7 @@ async def _send_once(base_url, partner_key, data, task_id, context_id, on_event)
 async def fetch_task(base_url: str, partner_key: str, task_id: str) -> Reply:
     """Ask the partner where one of our tasks stands, without sending it a new message."""
     card = await fetch_card(base_url)
-    http = httpx.AsyncClient(headers={KEY_HEADER: partner_key}, timeout=60)
+    http = httpx.AsyncClient(headers={KEY_HEADER: partner_key}, timeout=60, verify=net.ssl_context())
     client = await create_client(agent=card, client_config=ClientConfig(streaming=True, httpx_client=http))
     try:
         task = await client.get_task(GetTaskRequest(id=task_id))

@@ -1,0 +1,17 @@
+# Keep secrets, local data and tooling out of the image (the Dockerfile does COPY . .).
+# Pass settings at run time instead: docker compose reads .env (see docker-compose.yml).
+.env
+.git
+.github
+a2a/
+.venv/
+venv/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+benchmark*.json
+*.diff

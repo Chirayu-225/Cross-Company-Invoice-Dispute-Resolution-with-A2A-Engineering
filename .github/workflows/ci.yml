@@ -1,0 +1,151 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy
+        run: mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    env:
+      GEMINI_API_KEY: ""   # tests never call an LLM; notes come from templates
+      GROQ_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python-version }}", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - name: Tests (unit, property, injection, end-to-end with both agents)
+        run: python -m pytest -q
+      - name: Benchmark smoke run (fails if any invoice errors)
+        run: python -m scripts.benchmark --invoices 40 --out benchmark-ci.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "benchmark-py${{ matrix.python-version }}", path: benchmark-ci.json}
+
+  docker:
+    # The same setup a deployment uses: each company in its own container, listening on 0.0.0.0, which is
+    # why the agents insist on real partner keys and OPS_USERS. Nothing secret lives in the repository:
+    # the keys are generated fresh for every run and masked in the log.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install httpx   # all scripts/demo.py needs on the runner; the agents run in the containers
+
+      - name: Generate .env with random partner keys and OPS_USERS
+        run: |
+          cp .env.example .env
+          python - <<'EOF'
+          import re
+          import secrets
+          from pathlib import Path
+
+          text = Path(".env").read_text()
+          priya, ravi = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+          values = {
+              r"^BUYER_PARTNER_KEY=.*$": f"BUYER_PARTNER_KEY={secrets.token_urlsafe(32)}",
+              r"^SUPPLIER_PARTNER_KEY=.*$": f"SUPPLIER_PARTNER_KEY={secrets.token_urlsafe(32)}",
+              r"^# OPS_USERS=.*$": f"OPS_USERS=priya.finance:{priya},ravi.ap:{ravi}",
+              r"^# OPS_TOKEN=.*$": f"OPS_TOKEN={priya}",
+          }
+          for pattern, line in values.items():
+              text, n = re.subn(pattern, line, text, flags=re.M)
+              assert n == 1, f"{pattern} not found in .env.example"
+              print(f"::add-mask::{line.split('=', 1)[1]}")
+          Path(".env").write_text(text)
+          EOF
+
+      - name: Build the image
+        run: docker compose build
+
+      - name: Start both agents and the dashboard
+        run: docker compose up -d
+
+      - name: Wait until both agents and the dashboard answer
+        run: |
+          for url in http://localhost:8001/.well-known/agent-card.json \
+                     http://localhost:8002/.well-known/agent-card.json \
+                     http://localhost:8501/_stcore/health; do
+            for i in $(seq 1 60); do
+              if curl -fsS -o /dev/null "$url"; then echo "up: $url"; break; fi
+              if [ "$i" = 60 ]; then echo "::error::no answer from $url after 120 s"; docker compose ps; exit 1; fi
+              sleep 2
+            done
+          done
+
+      - name: The public demo keys must be refused
+        run: |
+          # A second copy of each agent with the demo key, on the 0.0.0.0 address the containers use.
+          for pair in "buyer BUYER_PARTNER_KEY=buyer-demo-key-change-me" "supplier SUPPLIER_PARTNER_KEY=supplier-demo-key-change-me"; do
+            set -- $pair
+            code=0
+            out=$(docker compose run --rm --no-deps -e "$2" "$1" 2>&1) || code=$?
+            echo "$out" | tail -5
+            if [ "$code" = 0 ] || ! echo "$out" | grep -q "Refusing to start"; then
+              echo "::error::$1 started (or failed another way) with the demo partner key"; exit 1
+            fi
+          done
+
+      - name: Run the demo scenarios against the containers
+        run: |
+          python -m scripts.demo | tee demo.log
+          # What each of the 7 invoices must end as (the buyer's ledger is printed at the end of the demo).
+          for expected in "INV-1001 +approved_for_payment" "INV-1002 +approved_for_payment" "INV-1003 +approved_for_payment" \
+                          "INV-1004 +approved_for_payment" "INV-1005 +rejected_duplicate" "INV-1006 +on_hold" "INV-1007 +on_hold"; do
+            grep -Eq "^ +$expected " demo.log || { echo "::error::unexpected outcome, wanted: $expected"; exit 1; }
+          done
+          grep -q "CN-7003  INV-1003  INR 15,000.00" demo.log   # the credit that waited for a human, then approved
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  postgres:
+    # Optional backend: the same suite against Postgres. SQLite stays the default in the jobs above.
+    # A service container cannot take a password generated during the run, so the database is started in a
+    # step instead: random password, masked in the log, never stored anywhere, container discarded afterwards.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - name: Start Postgres with a generated password
+        run: |
+          pw="$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          echo "PGPASSWORD=$pw" >> "$GITHUB_ENV"
+          docker run -d --name pg -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=a2a_test -p 5432:5432 postgres:16
+          for i in $(seq 1 30); do docker exec pg pg_isready -U postgres -d a2a_test && exit 0; sleep 2; done
+          docker logs pg; exit 1
+      - name: Tests on Postgres
+        run: python -m pytest -q --db=postgres
+        env:
+          A2A_TEST_PG_URL: postgresql://postgres@127.0.0.1:5432/a2a_test

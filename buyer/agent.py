@@ -17,7 +17,7 @@ from a2a.server.tasks import TaskUpdater
 from a2a.types import AgentSkill, TaskState
 
 from buyer import db, policy
-from common import a2a_kit, config, llm
+from common import a2a_kit, config, llm, messages, obs
 from common.mcp_tools import MCPTools
 from common.store import Audit, now
 
@@ -41,6 +41,9 @@ SKILLS = [
 def _decision(action: str, decided_by: str, message: dict, why: str = "") -> dict:
     """A decision that still has to reach the supplier. Saved as-is if the supplier is unreachable."""
     return {"action": action, "decided_by": decided_by, "decided_at": now(), "why": why, "message": message}
+
+
+PARTNER_GAVE_UP = {"TASK_STATE_FAILED", "TASK_STATE_REJECTED", "TASK_STATE_CANCELED"}
 
 
 def _same_outcome(action: str, reply: a2a_kit.Reply) -> bool:
@@ -94,13 +97,59 @@ class Buyer:
 
     # ------------------------------------------------------------------ main flow
     async def handle_invoice(self, inv: dict, say) -> dict:
+        """Book, match and settle one invoice. The invoice number is the idempotency key: a repeated
+        submission (for example the supplier's client retrying after a timeout) gets the stored answer,
+        and is never matched or disputed a second time."""
         number = inv["invoice_number"]
-        booked = await self.erp.call("record_invoice", invoice_number=number, supplier=inv.get("supplier", db.SUPPLIER),
+        booked = await self.erp.call("record_invoice", invoice_number=number, supplier=inv.get("supplier") or db.SUPPLIER,
                                      po_number=inv["po_number"], invoice_date=inv["invoice_date"],
-                                     lines=inv["lines"], total=inv["total"])
+                                     lines=inv["lines"], total=inv["total"], trace_id=obs.trace_id() or "")
         if not booked["recorded"]:
-            return {"invoice_number": number, "decision": "already_booked", "note": booked["reason"]}
+            return self._replay(number, booked)
+        try:
+            result = await self._process(inv, say)
+        except Exception as exc:
+            await self._hold_after_error(number, exc)
+            raise
+        await self.erp.call("save_invoice_decision", invoice_number=number, decision=result)
+        return result
 
+    def _replay(self, number: str, booked: dict) -> dict:
+        if not booked.get("same_content"):
+            self.audit("agent", f"refused {number}: number already used for a different invoice", {})
+            return {"invoice_number": number, "decision": "rejected_conflict",
+                    "note": "This invoice number is already booked with different lines or total."}
+        if booked.get("decision"):
+            self.audit("agent", f"repeat submission of {number}: returned the stored decision", {})
+            return {**booked["decision"], "replayed": True, "invoice_status": booked["status"]}
+        return {"invoice_number": number, "decision": "in_progress",
+                "note": "Already received and still being processed.", "invoice_status": booked["status"]}
+
+    async def _hold_after_error(self, number: str, exc: Exception) -> None:
+        """Something broke mid-way. Leave nothing half-done: hold the invoice, end any open dispute with
+        the supplier (escalate), and remember the answer so a repeat submission gets the same one."""
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        log.exception("invoice %s failed", number)
+        self.audit("agent", f"processing {number} failed; held for a person", {"error": error})
+        try:
+            await self.erp.call("set_invoice_status", invoice_number=number, status="on_hold",
+                                note="The agent hit an error; a person must review this invoice.")
+            d = await self.erp.call("get_dispute_for_invoice", invoice_number=number)
+            if d.get("found") and d["status"] in ("open", "negotiating"):
+                if d.get("a2a_task_id"):
+                    await self.deliver(d["dispute_id"], _decision(
+                        "escalate", "agent", {"kind": "escalate", "reason": "Buyer agent error; people will take over."},
+                        "agent error"), lambda _m: None)
+                else:
+                    await self.erp.call("upsert_dispute", dispute_id=d["dispute_id"], fields={
+                        "status": "escalated", "outcome": {"why": "agent error", "error": error}})
+            await self.erp.call("save_invoice_decision", invoice_number=number, decision={
+                "invoice_number": number, "decision": "on_hold", "why": "held for a person after an agent error"})
+        except Exception:
+            log.exception("could not finish holding %s after an error", number)
+
+    async def _process(self, inv: dict, say) -> dict:
+        number = inv["invoice_number"]
         say(f"Booked {number}. Running three-way match against {inv['po_number']}.")
         po = await self.erp.call("get_purchase_order", po_number=inv["po_number"])
         grn = await self.erp.call("get_goods_receipt", po_number=inv["po_number"])
@@ -114,7 +163,7 @@ class Buyer:
             say("PO, goods receipt and invoice agree. Approved for payment.")
             return {"invoice_number": number, "decision": "approved_for_payment", "amount_payable": inv["total"]}
 
-        dispute_id = f"DSP-{uuid.uuid4().hex[:6].upper()}"
+        dispute_id = f"DSP-{uuid.uuid4().hex[:8].upper()}"
         await self.erp.call("set_invoice_status", invoice_number=number, status="disputed",
                             note="; ".join(match["issues"]), match_result=match)
         await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
@@ -123,6 +172,33 @@ class Buyer:
         say(f"Mismatch ({match['type']}): {'; '.join(match['issues'])}. Opening dispute {dispute_id}.")
         result = await self.negotiate(dispute_id, inv, match, po, grn, say)
         return {"invoice_number": number, "dispute_id": dispute_id, **result}
+
+    async def _check_proposal(self, dispute_id: str, inv: dict, reply: a2a_kit.Reply,
+                              say) -> tuple[dict | None, dict | None]:
+        """(proposal, None) when the supplier's proposal is well formed. (None, result) when the dispute
+        ended here instead: the supplier's task failed, or its proposal did not fit the agreed format
+        (escalated to people, never guessed at)."""
+        if reply.state in PARTNER_GAVE_UP:
+            return None, await self._unreachable(dispute_id, inv, f"supplier task ended: {reply.state}", say,
+                                                 why="supplier agent could not process the dispute")
+        try:
+            return messages.parse_proposal(reply.artifacts.get("proposal") or {}), None
+        except messages.ValidationError as exc:
+            why = f"Supplier proposal did not match the agreed format ({messages.short_error(exc)})."
+            self.audit("a2a-in", "refused malformed proposal", {"dispute": dispute_id, "error": why})
+            return None, await self.deliver(dispute_id, _decision(
+                "escalate", "agent", {"kind": "escalate", "reason": "Malformed proposal; people will take over."},
+                why), say)
+
+    async def _notices_for(self, proposal: dict) -> dict[str, dict]:
+        """Look up, in OUR records, every price notice the supplier's proposal points to."""
+        out = {}
+        for ev in proposal.get("evidence", []):
+            if ev.get("type") == "price_notice":
+                found = await self.erp.call("get_price_notice_received", notice_id=ev["notice_id"])
+                if found.get("found"):
+                    out[ev["notice_id"]] = found
+        return out
 
     async def negotiate(self, dispute_id: str, inv: dict, match: dict, po: dict, grn: dict, say) -> dict:
         lock = self.locks.setdefault(dispute_id, asyncio.Lock())
@@ -148,8 +224,11 @@ class Buyer:
                 "status": "negotiating", "last_proposal": reply.artifacts.get("proposal", {})})
 
             while True:
-                proposal = reply.artifacts.get("proposal", {})
-                decision = policy.respond_to_proposal(dispute, proposal, rounds, po, grn)
+                proposal, ended = await self._check_proposal(dispute_id, inv, reply, say)
+                if proposal is None:
+                    return ended or {"decision": "escalated"}
+                notices = await self._notices_for(proposal)
+                decision = policy.respond_to_proposal(dispute, proposal, rounds, po, grn, notices)
                 self.audit("agent", f"round {rounds}: {decision['action']}", {"dispute": dispute_id,
                            "proposal": proposal, "decision": decision})
                 say(f"Round {rounds}: supplier proposed {proposal.get('resolution', {})}; buyer decides to {decision['action']}.")
@@ -315,14 +394,15 @@ class Buyer:
                    f"Approver {who} rejected the proposed settlement.")
         return {"decision": "rejected_by_approver"}
 
-    async def _unreachable(self, dispute_id: str, inv: dict, error: str, say) -> dict:
+    async def _unreachable(self, dispute_id: str, inv: dict, error: str, say,
+                           why: str = "supplier agent unreachable") -> dict:
         await self.erp.call("upsert_dispute", dispute_id=dispute_id, fields={
-            "status": "escalated", "outcome": {"why": "supplier agent unreachable", "error": error}})
+            "status": "escalated", "outcome": {"why": why, "error": error}})
         await self.erp.call("set_invoice_status", invoice_number=inv["invoice_number"], status="on_hold",
-                            note="Supplier agent unreachable; escalated to a person.")
-        self.audit("agent", "supplier unreachable, escalated", {"dispute": dispute_id, "error": error})
-        say("Supplier agent unreachable after 3 attempts. Invoice on hold, escalated to a person.")
-        return {"decision": "escalated", "why": "supplier agent unreachable"}
+                            note=f"{why[:1].upper()}{why[1:]}; escalated to a person.")
+        self.audit("agent", f"{why}, escalated", {"dispute": dispute_id, "error": error})
+        say(f"{why[:1].upper()}{why[1:]}. Invoice on hold, escalated to a person.")
+        return {"decision": "escalated", "why": why}
 
 
 class BuyerExecutor(AgentExecutor):
@@ -332,24 +412,38 @@ class BuyerExecutor(AgentExecutor):
         self.buyer = buyer
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        if context.message is None:  # the SDK always sends one; refuse to guess if it ever does not
+            raise ValueError("A2A request without a message")
         task = context.current_task or new_task_from_user_message(context.message)
         if not context.current_task:
             await event_queue.enqueue_event(task)
         up = TaskUpdater(event_queue, task.id, task.context_id)
-        data = a2a_kit.num(a2a_kit.first_data(context.message.parts))
-        self.buyer.audit("a2a-in", f"from supplier: {data.get('kind', 'unknown')}", {"task_id": task.id, "data": data})
+        raw = a2a_kit.num(a2a_kit.first_data(context.message.parts))
+        obs.set_trace(raw.get("trace_id"))
+        self.buyer.audit("a2a-in", f"from supplier: {str(raw.get('kind', 'unknown'))[:40]}", {"task_id": task.id, "data": raw})
 
-        if data.get("kind") != "invoice" or "invoice" not in data:
-            await up.reject(message=new_text_message('Expected {"kind": "invoice", "invoice": {...}}.'))
+        try:
+            data = messages.parse_invoice_message(raw)
+        except messages.ValidationError as exc:
+            why = messages.short_error(exc)
+            self.buyer.audit("a2a-in", "refused malformed invoice message", {"task_id": task.id, "error": why})
+            await up.reject(message=new_text_message(f"Invoice refused: {why}"))
             return
 
         async def emit(text: str) -> None:
             await up.update_status(TaskState.TASK_STATE_WORKING, message=new_text_message(text))
 
         pending: list[asyncio.Task] = []
-        say = lambda text: pending.append(asyncio.ensure_future(emit(text)))
+        say = lambda text: pending.append(asyncio.ensure_future(emit(text)))  # noqa: E731
         await up.start_work(message=new_text_message("Invoice received by Acme accounts payable agent."))
-        result = await self.buyer.handle_invoice(data["invoice"], say)
+        try:
+            result = await self.buyer.handle_invoice(data["invoice"], say)
+        except Exception:
+            # Never leave the task hanging in 'working': the supplier is told, and the invoice is on hold.
+            await asyncio.gather(*pending, return_exceptions=True)
+            await up.failed(message=new_text_message(
+                "Acme's agent could not process this invoice automatically. It is on hold for a person."))
+            return
         await asyncio.gather(*pending)
         await up.add_artifact(parts=[new_data_part(result)], name="invoice_decision")
         await up.complete(message=new_text_message(f"Decision: {result['decision']}"))

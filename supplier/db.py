@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 
 from common import config
-from common.store import connect
+from common.store import connect, table_exists
 
-DB_PATH = str(config.DATA_DIR / "supplier.db")
+DB_PATH = config.company_db("supplier")  # SQLite file, or a Postgres URL when DB_URL is set
 TASK_DB = str(config.DATA_DIR / "supplier_a2a_tasks.db")
 COMPANY = "Nova Components Ltd"
 CUSTOMER = "Acme Retail Pvt Ltd"
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS contracts (customer TEXT, sku TEXT, unit_price REAL, valid_from TEXT, valid_to TEXT);
+CREATE TABLE IF NOT EXISTS contracts (customer TEXT, sku TEXT, unit_price DOUBLE PRECISION, valid_from TEXT, valid_to TEXT);
 CREATE TABLE IF NOT EXISTS price_notices (
-  notice_id TEXT PRIMARY KEY, sku TEXT, new_price REAL, sent_date TEXT, effective_date TEXT
+  notice_id TEXT PRIMARY KEY, sku TEXT, new_price DOUBLE PRECISION, sent_date TEXT, effective_date TEXT
 );
 CREATE TABLE IF NOT EXISTS sales_orders (so_number TEXT PRIMARY KEY, customer TEXT, customer_po TEXT, order_date TEXT);
 CREATE TABLE IF NOT EXISTS shipments (
@@ -24,10 +24,10 @@ CREATE TABLE IF NOT EXISTS shipments (
 );
 CREATE TABLE IF NOT EXISTS invoices (
   invoice_number TEXT PRIMARY KEY, customer TEXT, customer_po TEXT, invoice_date TEXT,
-  lines TEXT, total REAL, status TEXT, note TEXT
+  lines TEXT, total DOUBLE PRECISION, status TEXT, note TEXT
 );
 CREATE TABLE IF NOT EXISTS credit_notes (
-  cn_number TEXT PRIMARY KEY, invoice_number TEXT, amount REAL, reason TEXT, created_at TEXT
+  cn_number TEXT PRIMARY KEY, invoice_number TEXT, amount DOUBLE PRECISION, reason TEXT, created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS disputes (
   a2a_task_id TEXT PRIMARY KEY, dispute_id TEXT, invoice_number TEXT, type TEXT, status TEXT,
@@ -91,7 +91,7 @@ def reset() -> None:
 
 def ensure() -> None:
     conn = connect(DB_PATH)
-    exists = conn.execute("SELECT name FROM sqlite_master WHERE name='invoices'").fetchone()
+    exists = table_exists(conn, "invoices")
     conn.close()
     if not exists:
         reset()

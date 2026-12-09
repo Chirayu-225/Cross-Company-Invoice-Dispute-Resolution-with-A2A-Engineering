@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -15,14 +14,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from common import a2a_kit, config, llm
-from common.store import AUDIT_SCHEMA, connect, rows
+from common import a2a_kit, config, llm, obs
+from common.store import connect, rows
 from supplier import db
 from supplier.agent import SKILLS, Supplier, SupplierExecutor
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s supplier %(levelname)s %(message)s")
-for noisy in ("httpx", "a2a", "mcp"):
-    logging.getLogger(noisy).setLevel(logging.WARNING)
+obs.setup_logging("supplier", config.LOG_FORMAT)
 supplier = Supplier()
 
 card = a2a_kit.build_card(
@@ -46,13 +43,14 @@ async def state(_: Request) -> JSONResponse:
     return JSONResponse({
         "company": db.COMPANY, "invoices": invoices, "credit_notes": credit_notes, "disputes": disputes,
         "audit": supplier.audit.recent(), "offline": supplier.offline, "llm": llm.providers() or ["template"],
-        "mcp_tools": supplier.billing.tool_names,
+        "mcp_tools": supplier.billing.tool_names, "demo_mode": config.DEMO_MODE,
     })
 
 
 async def send_invoice(request: Request) -> JSONResponse:
     number = request.path_params["invoice_number"]
-    supplier.audit("human", f"billing clerk sent {number}", {})
+    who, verified = a2a_kit.ops_identity(request, {})
+    supplier.audit("human", f"{who if verified else 'billing clerk'} sent {number}", {})
     return JSONResponse(await supplier.send_invoice(number))
 
 
@@ -64,9 +62,17 @@ async def set_offline(request: Request) -> JSONResponse:
 
 async def reset(_: Request) -> JSONResponse:
     db.reset()
-    supplier.audit.conn.executescript(AUDIT_SCHEMA)
+    supplier.audit.ensure_schema()
     supplier.offline = False
     return JSONResponse({"reset": True})
+
+
+async def verify_audit(_: Request) -> JSONResponse:
+    return JSONResponse(supplier.audit.verify())
+
+
+async def trace(request: Request) -> JSONResponse:
+    return JSONResponse({"company": db.COMPANY, "events": supplier.audit.for_trace(request.path_params["trace_id"])})
 
 
 async def _body(request: Request) -> dict:
@@ -91,10 +97,13 @@ app = a2a_kit.build_app(
     extra_routes=[
         Route("/ops/state", state),
         Route("/ops/invoices/{invoice_number}/send", send_invoice, methods=["POST"]),
-        Route("/ops/offline", set_offline, methods=["POST"]),
-        Route("/ops/reset", reset, methods=["POST"]),
+        Route("/ops/offline", a2a_kit.demo_only(set_offline), methods=["POST"]),
+        Route("/ops/reset", a2a_kit.demo_only(reset), methods=["POST"]),
+        Route("/ops/audit/verify", verify_audit),
+        Route("/ops/trace/{trace_id}", trace),
     ],
 )
 
 if __name__ == "__main__":
+    config.check_startup(config.SUPPLIER_HOST, config.SUPPLIER_PARTNER_KEY, config.DEMO_SUPPLIER_KEY)
     uvicorn.run(app, host=config.SUPPLIER_HOST, port=config.SUPPLIER_PORT, log_level="warning")

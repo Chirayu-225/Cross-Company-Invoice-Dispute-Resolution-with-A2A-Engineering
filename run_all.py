@@ -16,14 +16,14 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from common import config  # noqa: E402
+from common import config, net  # noqa: E402
 
 
 def wait_for(url: str, name: str, timeout: float = 40) -> bool:
     end = time.time() + timeout
     while time.time() < end:
         try:
-            if httpx.get(url + "/.well-known/agent-card.json", timeout=2).status_code == 200:
+            if httpx.get(url + "/.well-known/agent-card.json", timeout=2, verify=net.ssl_context()).status_code == 200:
                 print(f"  {name} is up: {url}")
                 return True
         except httpx.HTTPError:

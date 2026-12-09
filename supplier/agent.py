@@ -16,7 +16,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import AgentSkill
 
-from common import a2a_kit, config, llm
+from common import a2a_kit, config, llm, messages, obs
 from common.mcp_tools import MCPTools
 from common.store import Audit
 from supplier import db, policy
@@ -55,6 +55,7 @@ class Supplier:
 
     # ------------------------------------------------------------- outgoing: send an invoice
     async def send_invoice(self, invoice_number: str) -> dict:
+        trace = obs.set_trace(None)  # a new trace id follows this invoice through both companies
         inv = await self.billing.call("get_invoice", invoice_number=invoice_number)
         if not inv["found"]:
             return {"error": f"unknown invoice {invoice_number}"}
@@ -72,12 +73,20 @@ class Supplier:
             await self.billing.call("set_invoice_status", invoice_number=invoice_number, status="draft")
             self.audit("a2a-out", "buyer unreachable", {"error": str(exc)})
             return {"error": str(exc)}
+        if reply.state != "TASK_STATE_COMPLETED":
+            note = " ".join(reply.status_notes[-1:]) or reply.state
+            self.audit("a2a-in", f"buyer could not process {invoice_number}", {"state": reply.state, "note": note})
+            return {"buyer_task_id": reply.task_id, "state": reply.state, "trace_id": trace,
+                    "error": f"buyer agent ended the task as {reply.state}: {note}"[:300],
+                    "progress": [p for p in progress if p]}
         result = a2a_kit.num(reply.artifacts.get("invoice_decision", {}))
+        if not isinstance(result, dict) or not isinstance(result.get("decision"), str):
+            result = {"decision": "unknown"}
         self.audit("a2a-in", f"buyer decision: {result.get('decision')}", {"task_id": reply.task_id, "result": result})
         current = await self.billing.call("get_invoice", invoice_number=invoice_number)
         if result.get("decision") == "approved_for_payment" and current["status"] == "sent":
             await self.billing.call("set_invoice_status", invoice_number=invoice_number, status="accepted")
-        return {"buyer_task_id": reply.task_id, "state": reply.state, "result": result,
+        return {"buyer_task_id": reply.task_id, "state": reply.state, "result": result, "trace_id": trace,
                 "progress": [p for p in progress if p]}
 
     # ------------------------------------------------------------- incoming: dispute rounds
@@ -132,36 +141,73 @@ class SupplierExecutor(AgentExecutor):
         self.s = supplier
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        if context.message is None:  # the SDK always sends one; refuse to guess if it ever does not
+            raise ValueError("A2A request without a message")
         s = self.s
-        data = a2a_kit.num(a2a_kit.first_data(context.message.parts))
-        kind = data.get("kind", "unknown")
+        raw = a2a_kit.num(a2a_kit.first_data(context.message.parts))
+        obs.set_trace(raw.get("trace_id"))
         task = context.current_task or new_task_from_user_message(context.message)
-        if not context.current_task:
+        is_new = not context.current_task
+        if is_new:
             await event_queue.enqueue_event(task)
         up = TaskUpdater(event_queue, task.id, task.context_id)
-        s.audit("a2a-in", f"from buyer: {kind}", {"task_id": task.id, "data": data})
+        s.audit("a2a-in", f"from buyer: {str(raw.get('kind', 'unknown'))[:40]}", {"task_id": task.id, "data": raw})
 
-        if not context.current_task:  # a new dispute
+        try:
+            data = messages.parse_buyer_message(raw)
+        except messages.ValidationError as exc:
+            why = messages.short_error(exc)
+            s.audit("a2a-in", "refused malformed message", {"task_id": task.id, "error": why})
+            if is_new:
+                await up.reject(message=new_text_message(f"Message refused: {why}"))
+            else:  # keep the open dispute waiting for a valid message
+                await up.requires_input(message=new_text_message(f"Message refused: {why}"))
+            return
+
+        try:
+            await self._handle(s, up, task.id, data, is_new)
+        except Exception as exc:
+            # Never leave the dispute hanging in 'working': record it and end the task as failed.
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            log.exception("dispute task %s failed", task.id)
+            s.audit("agent", "dispute processing failed; account managers will take over", {"error": error})
+            try:
+                await s.billing.call("save_dispute", a2a_task_id=task.id, fields={
+                    "status": "error", "outcome": {"error": error}})
+            except Exception:
+                log.exception("could not record the failure of %s", task.id)
+            await up.failed(message=new_text_message(
+                "Nova's agent could not process this dispute. Our account managers will contact you."))
+
+    async def _handle(self, s: Supplier, up: TaskUpdater, task_id: str, data: dict, is_new: bool) -> None:
+        kind = data["kind"]
+        if is_new:  # a new dispute
             if kind != "dispute_open":
                 await up.reject(message=new_text_message('Start a dispute with {"kind": "dispute_open", ...}.'))
                 return
             await up.start_work(message=new_text_message(
                 f"Nova dispute agent checking {data['invoice_number']} against contracts and shipments."))
-            await s.billing.call("save_dispute", a2a_task_id=task.id, fields={
+            await s.billing.call("save_dispute", a2a_task_id=task_id, fields={
                 "dispute_id": data["dispute_id"], "invoice_number": data["invoice_number"], "type": data["type"],
                 "status": "investigating", "opening": data})
             await s.billing.call("set_invoice_status", invoice_number=data["invoice_number"], status="disputed")
-            proposal = await s.make_proposal(task.id, data, [], 1)
+            proposal = await s.make_proposal(task_id, data, [], 1)
             await up.add_artifact(parts=[new_data_part(proposal)], name="proposal")
             await up.requires_input(message=new_text_message(f"Proposal round 1: {proposal['note']}"))
             return
 
-        record = await s.billing.call("get_dispute", a2a_task_id=task.id)
+        record = await s.billing.call("get_dispute", a2a_task_id=task_id)
+        if not record.get("found"):
+            raise LookupError(f"no dispute record for task {task_id}")
+        if kind == "dispute_open":
+            await up.requires_input(message=new_text_message("This dispute is already open; send a counter, "
+                                                             "acceptance, withdrawal or escalation."))
+            return
         if kind == "counter":
             round_no = int(record["rounds"]) + 1
             await up.start_work(message=new_text_message(f"Reviewing buyer's evidence (round {round_no})."))
             dispute = record["opening"]  # the buyer's original claim (lines, type, amount)
-            proposal = await s.make_proposal(task.id, dispute, data.get("evidence", []), round_no)
+            proposal = await s.make_proposal(task_id, dispute, data.get("evidence", []), round_no)
             await up.add_artifact(parts=[new_data_part(proposal)], name="proposal")
             await up.requires_input(message=new_text_message(f"Proposal round {round_no}: {proposal['note']}"))
             return
@@ -181,30 +227,27 @@ class SupplierExecutor(AgentExecutor):
             else:
                 outcome = {"action": "none"}
             outcome["approved_by_buyer"] = data.get("approved_by", "")
-            await s.billing.call("save_dispute", a2a_task_id=task.id, fields={"status": "resolved", "outcome": outcome})
+            await s.billing.call("save_dispute", a2a_task_id=task_id, fields={"status": "resolved", "outcome": outcome})
             s.audit("agent", "resolution applied", outcome)
             await up.add_artifact(parts=[new_data_part(outcome)], name="resolution")
             await up.complete(message=new_text_message("Resolution applied. Dispute closed."))
             return
 
         if kind == "withdraw":
-            await s.billing.call("save_dispute", a2a_task_id=task.id, fields={
+            await s.billing.call("save_dispute", a2a_task_id=task_id, fields={
                 "status": "withdrawn_by_buyer", "outcome": {"note": data.get("note", "")}})
             await s.billing.call("set_invoice_status", invoice_number=record["invoice_number"], status="accepted")
             await up.complete(message=new_text_message("Buyer withdrew the dispute. Invoice stands."))
             return
 
-        if kind == "escalate":
-            await s.billing.call("save_dispute", a2a_task_id=task.id, fields={
-                "status": "escalated", "outcome": {"reason": data.get("reason", "")}})
-            await s.billing.call("set_invoice_status", invoice_number=record["invoice_number"], status="disputed",
-                                 note="Escalated to account managers.")
-            await up.add_artifact(parts=[new_data_part({"action": "escalated", "reason": data.get("reason", "")})],
-                                  name="resolution")
-            await up.complete(message=new_text_message("Escalated to account managers on both sides."))
-            return
-
-        await up.requires_input(message=new_text_message(f"Unknown message kind '{kind}'."))
+        # escalate
+        await s.billing.call("save_dispute", a2a_task_id=task_id, fields={
+            "status": "escalated", "outcome": {"reason": data.get("reason", "")}})
+        await s.billing.call("set_invoice_status", invoice_number=record["invoice_number"], status="disputed",
+                             note="Escalated to account managers.")
+        await up.add_artifact(parts=[new_data_part({"action": "escalated", "reason": data.get("reason", "")})],
+                              name="resolution")
+        await up.complete(message=new_text_message("Escalated to account managers on both sides."))
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        raise NotImplementedError
+        raise NotImplementedError("Disputes end by acceptance, withdrawal or escalation, not cancellation.")
