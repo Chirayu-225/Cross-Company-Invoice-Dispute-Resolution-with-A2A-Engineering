@@ -31,7 +31,7 @@ import httpx
 from analytics import export, report
 from common import config, net
 from common.store import connect
-from scripts.harness import OPS_TOKEN, start_agents, stop_agents
+from scripts.harness import OPS_TOKEN, drop_run_schemas, start_agents, stop_agents
 
 AUTH = {"Authorization": f"Bearer {OPS_TOKEN}"}
 CUSTOMER, SUPPLIER = "Acme Retail Pvt Ltd", "Nova Components Ltd"
@@ -46,9 +46,9 @@ def _expected_for_credit(credit: float, limit: float) -> str:
     return "pending_approval" if credit > limit else "resolved"
 
 
-def seed(data_dir: Path, n: int, rng: random.Random, limit: float) -> list[dict]:
+def seed(targets: dict[str, str], n: int, rng: random.Random, limit: float) -> list[dict]:
     """Write synthetic records into BOTH companies' databases. Returns one plan entry per invoice."""
-    buyer, supplier = connect(str(data_dir / "buyer.db")), connect(str(data_dir / "supplier.db"))
+    buyer, supplier = connect(targets["buyer"]), connect(targets["supplier"])
     names = list(SCENARIOS)
     weights = [SCENARIOS[s] for s in names]
     plans: list[dict] = []
@@ -171,14 +171,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--invoices", type=int, default=200)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--db-url", default="", help="Postgres URL, no password (PGPASSWORD is read from the env); default SQLite")
     ap.add_argument("--out", type=Path, help="write the full result as JSON")
     args = ap.parse_args(argv)
 
     with tempfile.TemporaryDirectory(prefix="a2a-bench-") as tmp:
         data_dir = Path(tmp)
-        urls, procs = start_agents(data_dir)
+        urls, procs = start_agents(data_dir, db_url=args.db_url)
         try:
-            plans = seed(data_dir, args.invoices, random.Random(args.seed), config.AUTO_APPROVE_LIMIT)
+            plans = seed(urls["db"], args.invoices, random.Random(args.seed), config.AUTO_APPROVE_LIMIT)
             print(f"Seeded {len(plans)} invoices. Sending {args.concurrency} at a time...")
             started = time.perf_counter()
             results = asyncio.run(run(urls, plans, args.concurrency))
@@ -189,8 +190,9 @@ def main(argv: list[str] | None = None) -> int:
             stop_agents(procs)
         lake = data_dir / "lake"
         for company in ("buyer", "supplier"):
-            export.export(company, data_dir / f"{company}.db", lake)
+            export.export(company, urls["db"][company], lake)
         analytics = report.report("buyer", lake)
+        drop_run_schemas(urls)
 
     summary["audit_chains_verify"] = {side: v["ok"] for side, v in audits.items()}
     summary["audit_rows"] = {side: v["rows"] for side, v in audits.items()}
@@ -199,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         "auto_approved_settlements", "human_approved_settlements", "disputes_by_type")}
     summary["settings"] = {"invoices": args.invoices, "concurrency": args.concurrency, "seed": args.seed,
                            "llm": "none (template notes)", "auto_approve_limit": config.AUTO_APPROVE_LIMIT,
-                           "python": sys.version.split()[0]}
+                           "python": sys.version.split()[0], "backend": "postgres" if args.db_url else "sqlite"}
     bad = [r for r in results if r["error"] or r["decision"] != r["expected"]]
     if bad:
         summary["first_problems"] = bad[:5]

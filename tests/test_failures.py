@@ -85,8 +85,8 @@ def test_supplier_task_fails_cleanly_when_its_billing_system_breaks(serve):
     assert "dispute processing failed; account managers will take over" in broken.events
 
 
-def test_buyer_holds_the_invoice_after_an_error_and_replays_that_answer(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "buyer.db"))
+def test_buyer_holds_the_invoice_after_an_error_and_replays_that_answer(db_target, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", db_target("buyer"))
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")
     monkeypatch.setattr(config, "GROQ_API_KEY", "")
 

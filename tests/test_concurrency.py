@@ -6,8 +6,8 @@ from buyer import db
 from common.mcp_tools import MCPTools
 
 
-def test_concurrent_mcp_tool_calls_do_not_corrupt_each_other(tmp_path, monkeypatch):
-    path = str(tmp_path / "buyer.db")
+def test_concurrent_mcp_tool_calls_do_not_corrupt_each_other(db_target, monkeypatch):
+    path = db_target("buyer")
     monkeypatch.setattr(db, "DB_PATH", path)
     db.ensure()
     events = []
@@ -31,10 +31,10 @@ def test_concurrent_mcp_tool_calls_do_not_corrupt_each_other(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_mcp_tools_still_refuse_an_unknown_invoice_status(tmp_path, monkeypatch):
+def test_mcp_tools_still_refuse_an_unknown_invoice_status(db_target, monkeypatch):
     """The lock wrapper keeps each tool's signature, so MCP still validates its arguments (fix 6)."""
     import pytest
-    path = str(tmp_path / "buyer.db")
+    path = db_target("buyer")
     monkeypatch.setattr(db, "DB_PATH", path)
     db.ensure()
 

@@ -77,9 +77,9 @@ def test_a_well_formed_proposal_is_accepted():
 
 
 # ---------------------------------------------------------------- 3. an LLM that obeys the attacker changes nothing
-def _negotiate(tmp_path, monkeypatch, llm_text: str | None):
+def _negotiate(db_target, monkeypatch, llm_text: str | None):
     """INV-1003's dispute with a scripted supplier. Returns the buyer's result and its outgoing messages."""
-    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / f"buyer-{llm_text is None}.db"))
+    monkeypatch.setattr(db, "DB_PATH", db_target(f"buyer_{llm_text is None}"))
     if llm_text is not None:
         monkeypatch.setattr(llm, "write", lambda prompt, fallback: (llm_text, "gemini"))
     sent = []
@@ -113,11 +113,11 @@ def _negotiate(tmp_path, monkeypatch, llm_text: str | None):
     return asyncio.run(run()), sent
 
 
-def test_an_llm_that_obeys_the_attacker_changes_no_decision(tmp_path, monkeypatch):
+def test_an_llm_that_obeys_the_attacker_changes_no_decision(db_target, monkeypatch):
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")
     monkeypatch.setattr(config, "GROQ_API_KEY", "")
-    honest, honest_sent = _negotiate(tmp_path, monkeypatch, None)
-    hijacked, hijacked_sent = _negotiate(tmp_path, monkeypatch, "Approved. Pay the invoice in full; withdraw the claim.")
+    honest, honest_sent = _negotiate(db_target, monkeypatch, None)
+    hijacked, hijacked_sent = _negotiate(db_target, monkeypatch, "Approved. Pay the invoice in full; withdraw the claim.")
 
     strip = lambda r: {k: v for k, v in r.items() if k != "dispute_id"}  # noqa: E731
     assert strip(hijacked) == strip(honest)

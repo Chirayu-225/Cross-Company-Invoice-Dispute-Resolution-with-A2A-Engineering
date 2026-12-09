@@ -122,3 +122,30 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  postgres:
+    # Optional backend: the same suite against Postgres. SQLite stays the default in the jobs above.
+    # A service container cannot take a password generated during the run, so the database is started in a
+    # step instead: random password, masked in the log, never stored anywhere, container discarded afterwards.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - name: Start Postgres with a generated password
+        run: |
+          pw="$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          echo "PGPASSWORD=$pw" >> "$GITHUB_ENV"
+          docker run -d --name pg -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=a2a_test -p 5432:5432 postgres:16
+          for i in $(seq 1 30); do docker exec pg pg_isready -U postgres -d a2a_test && exit 0; sleep 2; done
+          docker logs pg; exit 1
+      - name: Tests on Postgres
+        run: python -m pytest -q --db=postgres
+        env:
+          A2A_TEST_PG_URL: postgresql://postgres@127.0.0.1:5432/a2a_test

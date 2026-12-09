@@ -31,6 +31,19 @@ def env(name: str, default: str = "") -> str:
 DATA_DIR = Path(env("DATA_DIR", str(ROOT / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+# Optional Postgres backend. Unset = SQLite files in DATA_DIR (the default). Example, without a password
+# (libpq reads PGPASSWORD): postgresql://postgres@localhost:5432/a2a. Each company gets its own schema.
+DB_URL = env("DB_URL", "").strip()
+DB_POOL_MAX = int(env("DB_POOL_MAX", "4"))
+DB_SCHEMA_PREFIX = env("DB_SCHEMA_PREFIX", "")  # lets test runs use throwaway schemas next to real ones
+
+
+def company_db(company: str) -> str:
+    """Where a company's records live: its own SQLite file, or its own schema in the Postgres database."""
+    if DB_URL:
+        return f"{DB_URL}{'&' if '?' in DB_URL else '?'}schema={DB_SCHEMA_PREFIX}{company}"
+    return str(DATA_DIR / f"{company}.db")
+
 # Where each company's agent listens, and the address the other company uses to reach it.
 BUYER_HOST = env("BUYER_HOST", "127.0.0.1")
 BUYER_PORT = int(env("BUYER_PORT", "8001"))

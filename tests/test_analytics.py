@@ -9,7 +9,7 @@ def test_export_and_report_after_the_demo_scenarios(agents, tmp_path):
         post(f"{agents['supplier']}/ops/invoices/{number}/send")
     lake = tmp_path / "lake"
     for company in ("buyer", "supplier"):
-        counts = export.export(company, agents["data_dir"] / f"{company}.db", lake)
+        counts = export.export(company, agents["db"][company], lake)
         assert counts["audit"] > 0 and counts["disputes"] == 5
 
     b = report.report("buyer", lake)

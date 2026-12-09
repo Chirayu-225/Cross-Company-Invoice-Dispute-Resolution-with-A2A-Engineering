@@ -120,8 +120,8 @@ VALID_PROPOSAL = {"round": 1, "position": "reject", "resolution": {"action": "no
 
 
 @pytest.mark.parametrize("action", ["accept", "withdraw", "escalate"])
-def test_agent_decision_is_saved_then_retried(action, tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "buyer.db"))
+def test_agent_decision_is_saved_then_retried(action, db_target, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", db_target("buyer"))
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")  # no LLM calls from tests
     monkeypatch.setattr(config, "GROQ_API_KEY", "")
     monkeypatch.setattr(policy, "respond_to_proposal",

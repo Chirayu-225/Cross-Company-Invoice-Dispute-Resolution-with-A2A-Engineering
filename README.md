@@ -184,6 +184,29 @@ progress back and ends with an `invoice_decision` artifact.
 All in `.env` (see `.env.example`): `AUTO_APPROVE_LIMIT` (₹10,000), `MAX_ROUNDS` (3), LLM keys and
 model names, partner keys, `OPS_USERS` and `OPS_TOKEN`, `DEMO_MODE`, `LOG_FORMAT`, and the two agents' URLs.
 
+## Optional Postgres backend
+
+SQLite is the default and needs nothing. To keep both companies' records in Postgres instead, set `DB_URL`
+**without a password** and give libpq the password through the environment:
+
+```
+export PGPASSWORD='<your-password>'          # PowerShell: $env:PGPASSWORD = '<your-password>'
+export DB_URL=postgresql://postgres@localhost:5432/a2a
+python run_all.py --no-ui
+```
+
+* Each company gets its own **schema** (`buyer`, `supplier`) in that database, so the trust boundary is the same
+  as with two SQLite files. The database itself must already exist; the schemas are created on first start.
+* The audit log is append-only and hash-chained on Postgres too: triggers raise an error on `UPDATE`, `DELETE`
+  and `TRUNCATE`, and `/ops/audit/verify` recomputes the chain.
+* Connections come from a small pool (`DB_POOL_MAX`, default 4 per process). The A2A SDK's own task store stays
+  in SQLite files under `DATA_DIR`: its async driver for Postgres does not run on every platform.
+* Never put the password in `DB_URL`, `.env.example`, compose files or CI. In the local, git-ignored `.env`
+  a `PGPASSWORD=...` line is fine.
+* Tests and benchmark: `python -m pytest -q --db=postgres` (database `a2a_test` on localhost, or set
+  `A2A_TEST_PG_URL`; every test uses throwaway schemas) and
+  `python -m scripts.benchmark --db-url postgresql://postgres@localhost:5432/a2a_test`.
+
 ## Benchmark
 
 `python -m scripts.benchmark --invoices 200 --concurrency 4`: 200 synthetic invoices across six scenarios

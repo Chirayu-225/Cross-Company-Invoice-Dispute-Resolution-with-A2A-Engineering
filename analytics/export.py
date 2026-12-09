@@ -23,6 +23,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from common import config
+from common.store import connect, is_postgres
 
 TABLES = {
     "buyer": ["invoices", "disputes", "audit"],
@@ -31,8 +32,14 @@ TABLES = {
 DEFAULT_LAKE = config.DATA_DIR / "lake"
 
 
-def _db_path(company: str) -> Path:
-    return config.DATA_DIR / f"{company}.db"
+def _db_path(company: str) -> str:
+    return config.company_db(company)
+
+
+def _read_table(conn, table: str) -> pd.DataFrame:
+    cur = conn.execute(f"SELECT * FROM {table}")  # nosec B608 - fixed table names
+    cols = [d[0] for d in cur.description]
+    return pd.DataFrame([list(r.values()) if isinstance(r, dict) else tuple(r) for r in cur.fetchall()], columns=cols)
 
 
 def _json(value):
@@ -73,22 +80,27 @@ def _flatten_invoices(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop(columns=[c for c in ("lines", "match_result", "decision") if c in df])
 
 
-def export(company: str, db_path: Path | None = None, lake: Path | None = None) -> dict:
-    """Write the company's tables to Parquet. Returns {table: row count}."""
-    db_path = Path(db_path or _db_path(company))
+def export(company: str, db_path: Path | str | None = None, lake: Path | None = None) -> dict:
+    """Write the company's tables to Parquet. Returns {table: row count}.
+    `db_path` is a SQLite file or a Postgres target (see common.store); default: this deployment's database."""
+    target = str(db_path or _db_path(company))
     out_dir = Path(lake or DEFAULT_LAKE) / company
-    if not db_path.exists():
-        raise FileNotFoundError(f"{db_path} does not exist. Start the agents and run some invoices first.")
+    if not is_postgres(target) and not Path(target).exists():
+        raise FileNotFoundError(f"{target} does not exist. Start the agents and run some invoices first.")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
     counts = {}
-    # Read-only: never touch live data. closing(): `with sqlite3.connect()` only ends a transaction and leaves
-    # the file open, which on Windows blocks deleting or moving the database afterwards.
-    uri = f"file:{db_path.as_posix()}?mode=ro"
-    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+    # SQLite is opened read-only: never touch live data. closing(): `with sqlite3.connect()` only ends a
+    # transaction and leaves the file open, which on Windows blocks deleting or moving the database afterwards.
+    # Postgres is only ever sent SELECTs here.
+    if is_postgres(target):
+        conn = connect(target)
+    else:
+        conn = sqlite3.connect(f"file:{Path(target).as_posix()}?mode=ro", uri=True)
+    with contextlib.closing(conn):
         for table in TABLES[company]:
-            df = pd.read_sql_query(f"SELECT * FROM {table}", conn)  # nosec B608 - fixed table names
+            df = _read_table(conn, table)
             if table == "disputes":
                 df = _flatten_disputes(df, company)
             elif table == "invoices":
@@ -107,7 +119,7 @@ def export(company: str, db_path: Path | None = None, lake: Path | None = None) 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--company", choices=sorted(TABLES), required=True)
-    ap.add_argument("--db", type=Path, help="the company's SQLite file (default: data/<company>.db)")
+    ap.add_argument("--db", help="SQLite file or Postgres URL (default: this deployment's database)")
     ap.add_argument("--lake", type=Path, help="output folder (default: data/lake)")
     args = ap.parse_args(argv)
     print(json.dumps(export(args.company, args.db, args.lake)))
