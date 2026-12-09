@@ -1,5 +1,7 @@
 # Each company runs in its own container with its own data volume: a real trust boundary.
 #   docker compose up --build      then open http://localhost:8501
+# The agents listen on 0.0.0.0 here, so they refuse to start until .env sets new partner keys and
+# OPS_USERS (plus OPS_TOKEN for the dashboard). See .env.example.
 services:
   supplier:
     build: .
@@ -7,6 +9,7 @@ services:
     env_file: [{path: .env, required: false}]
     environment:
       SUPPLIER_HOST: 0.0.0.0
+      LOG_FORMAT: json
       SUPPLIER_URL: http://supplier:8002
       BUYER_URL: http://buyer:8001
       DATA_DIR: /data
@@ -19,6 +22,7 @@ services:
     env_file: [{path: .env, required: false}]
     environment:
       BUYER_HOST: 0.0.0.0
+      LOG_FORMAT: json
       BUYER_URL: http://buyer:8001
       SUPPLIER_URL: http://supplier:8002
       DATA_DIR: /data
@@ -28,6 +32,7 @@ services:
   dashboard:
     build: .
     command: streamlit run dashboard/app.py --server.address 0.0.0.0 --server.headless true
+    env_file: [{path: .env, required: false}]
     environment:
       BUYER_URL: http://buyer:8001
       SUPPLIER_URL: http://supplier:8002
