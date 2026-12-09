@@ -41,8 +41,29 @@ SUPPLIER_PORT = int(env("SUPPLIER_PORT", "8002"))
 SUPPLIER_URL = env("SUPPLIER_URL", f"http://127.0.0.1:{SUPPLIER_PORT}")
 
 # Partner keys: each company gives the other a key to call its A2A endpoint.
-BUYER_PARTNER_KEY = env("BUYER_PARTNER_KEY", "buyer-demo-key-change-me")        # supplier uses this to call buyer
-SUPPLIER_PARTNER_KEY = env("SUPPLIER_PARTNER_KEY", "supplier-demo-key-change-me")  # buyer uses this to call supplier
+DEMO_BUYER_KEY = "buyer-demo-key-change-me"
+DEMO_SUPPLIER_KEY = "supplier-demo-key-change-me"
+BUYER_PARTNER_KEY = env("BUYER_PARTNER_KEY", DEMO_BUYER_KEY)            # supplier uses this to call buyer
+SUPPLIER_PARTNER_KEY = env("SUPPLIER_PARTNER_KEY", DEMO_SUPPLIER_KEY)   # buyer uses this to call supplier
+# The demo keys are accepted only while an agent listens on this machine alone (127.0.0.1).
+# Set ALLOW_DEMO_KEYS=true to override that for a throwaway setup; never for a shared one.
+ALLOW_DEMO_KEYS = env("ALLOW_DEMO_KEYS", "false").lower() == "true"
+
+# People who may use the /ops endpoints (dashboard, approvals): "name:token,name:token".
+# When set, every /ops call needs "Authorization: Bearer <token>", and an approval is recorded
+# under the name that owns the token, never a name sent in the request body.
+# When empty, /ops is open: allowed only while the agent listens on 127.0.0.1.
+OPS_USERS = {
+    name.strip(): token.strip()
+    for name, _, token in (pair.partition(":") for pair in env("OPS_USERS").split(",") if pair.strip())
+    if name.strip() and token.strip()
+}
+# The token the dashboard and scripts send to /ops (one of the OPS_USERS tokens).
+OPS_TOKEN = env("OPS_TOKEN")
+# Demo-only controls (/ops/reset, /ops/offline). Turn off for anything shared.
+DEMO_MODE = env("DEMO_MODE", "true").lower() == "true"
+
+LOG_FORMAT = env("LOG_FORMAT", "text")  # "json" for one JSON object per line (log pipelines, Docker)
 
 # Buyer's approval policy.
 AUTO_APPROVE_LIMIT = float(env("AUTO_APPROVE_LIMIT", "10000"))  # INR: credits above this need a person
@@ -54,3 +75,29 @@ GEMINI_API_KEY = env("GEMINI_API_KEY")
 GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
 GROQ_API_KEY = env("GROQ_API_KEY")
 GROQ_MODEL = env("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def startup_problems(host: str, partner_key: str, demo_key: str) -> list[str]:
+    """Settings that would leave an agent open when other machines can reach it. Empty list: safe to start."""
+    problems = []
+    local = host in LOOPBACK
+    if not partner_key:
+        problems.append("The partner key is empty.")
+    elif partner_key == demo_key and not local and not ALLOW_DEMO_KEYS:
+        problems.append(f"The partner key is the public demo key and the agent listens on {host}. "
+                        "Set BUYER_PARTNER_KEY / SUPPLIER_PARTNER_KEY to new values, for example: "
+                        'python -c "import secrets; print(secrets.token_urlsafe(32))"')
+    if not OPS_USERS and not local:
+        problems.append(f"OPS_USERS is empty and the agent listens on {host}, so anyone could approve credits. "
+                        "Set OPS_USERS=name:token (and OPS_TOKEN for the dashboard).")
+    return problems
+
+
+def check_startup(host: str, partner_key: str, demo_key: str) -> None:
+    """Refuse to start with unsafe settings (fail closed): a mistake should stop the deploy, not open the API."""
+    problems = startup_problems(host, partner_key, demo_key)
+    if problems:
+        raise SystemExit("Refusing to start:\n  - " + "\n  - ".join(problems))

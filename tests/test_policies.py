@@ -51,10 +51,12 @@ def test_counters_late_price_notice():
     assert bp.respond_to_proposal(d, p, 1, PO, GRN)["action"] == "counter"
 
 
-def test_withdraws_when_notice_predates_po():
+def test_withdraws_when_our_records_show_notice_predates_po():
     d = {"type": "price_mismatch", "claim_amount": 200}
-    p = {"resolution": {"action": "none"}, "evidence": [{"type": "price_notice", "sent_date": "2026-10-01"}]}
-    assert bp.respond_to_proposal(d, p, 1, PO, GRN)["action"] == "withdraw"
+    p = {"resolution": {"action": "none"},
+         "evidence": [{"type": "price_notice", "notice_id": "PN", "sent_date": "2026-10-01"}]}
+    ours = {"PN": {"notice_id": "PN", "received_date": "2026-10-02"}}
+    assert bp.respond_to_proposal(d, p, 1, PO, GRN, ours)["action"] == "withdraw"
 
 
 def test_escalates_after_max_rounds():
@@ -109,3 +111,11 @@ def test_supplier_voids_duplicate():
     f["other_invoices"] = [first, f["invoice"]]
     p = sp.propose({"type": "duplicate_invoice"}, f, [], 1)
     assert p["resolution"]["action"] == "void_invoice"
+
+
+def test_billing_more_than_ordered_is_a_mismatch():
+    """Regression, found by Hypothesis: 3 billed and 3 received on a PO for 1 used to be approved."""
+    po = {**PO, "lines": [{"sku": "A", "qty": 1, "unit_price": 10.0}]}
+    grn = {**GRN, "lines": [{"sku": "A", "qty_received": 3}]}
+    m = bp.three_way_match(inv(qty=3), po, grn, [])
+    assert m["status"] == "mismatch" and m["claim_amount"] == 20

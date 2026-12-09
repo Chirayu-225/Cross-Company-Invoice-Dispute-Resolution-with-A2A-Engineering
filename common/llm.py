@@ -10,7 +10,7 @@ import logging
 
 import httpx
 
-from . import config
+from . import config, net
 
 log = logging.getLogger("llm")
 
@@ -28,7 +28,7 @@ def _gemini(prompt: str) -> str:
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 200},
     }
-    r = httpx.post(url, params={"key": config.GEMINI_API_KEY}, json=body, timeout=20)
+    r = httpx.post(url, params={"key": config.GEMINI_API_KEY}, json=body, timeout=20, verify=net.ssl_context())
     r.raise_for_status()
     return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
 
@@ -44,6 +44,7 @@ def _groq(prompt: str) -> str:
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
         },
         timeout=20,
+        verify=net.ssl_context(),
     )
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"].strip()

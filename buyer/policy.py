@@ -50,6 +50,9 @@ def three_way_match(invoice: dict, po: dict, grn: dict, earlier_invoices: list[d
         if il["qty"] > got:
             qty_issue = True
             issues.append(f"{sku}: billed {il['qty']} units, warehouse received {got}")
+        if il["qty"] > pl["qty"]:  # found by tests/test_properties.py: over-delivery was billed and paid
+            qty_issue = True
+            issues.append(f"{sku}: billed {il['qty']} units, PO ordered {pl['qty']}")
         claim += max(0.0, billed - owed)
 
     if not issues:
@@ -58,23 +61,37 @@ def three_way_match(invoice: dict, po: dict, grn: dict, earlier_invoices: list[d
     return {"status": "mismatch", "type": kind, "issues": issues, "lines": lines, "claim_amount": round(claim, 2)}
 
 
+def _line_key(lines: list[dict]) -> list[tuple]:
+    return sorted((l["sku"], l["qty"], round(l["unit_price"], 2)) for l in lines)
+
+
 def _same_lines(a: list[dict], b: list[dict]) -> bool:
-    key = lambda ls: sorted((l["sku"], l["qty"], round(l["unit_price"], 2)) for l in ls)
-    return key(a) == key(b)
+    return _line_key(a) == _line_key(b)
 
 
 def needs_human(amount: float) -> bool:
     return amount > config.AUTO_APPROVE_LIMIT
 
 
-def respond_to_proposal(dispute: dict, proposal: dict, rounds_done: int, po: dict, grn: dict) -> dict:
+def respond_to_proposal(dispute: dict, proposal: dict, rounds_done: int, po: dict, grn: dict,
+                        notices_received: dict[str, dict] | None = None) -> dict:
     """Decide how to answer the supplier's latest proposal.
+
+    Only facts from the buyer's OWN records decide. The supplier's evidence says which records to look at
+    (for example a notice id), never what they contain: `notices_received` holds the price notices as the
+    buyer logged them, keyed by notice id, and the date that counts is when a notice reached the buyer.
 
     Returns {"action": "accept" | "counter" | "withdraw" | "escalate", ...}.
     """
     claim = dispute["claim_amount"]
     res = proposal.get("resolution", {})
     can_counter = rounds_done < config.MAX_ROUNDS
+    notices_received = notices_received or {}
+
+    def counter_or_escalate(why: str, escalate_why: str) -> dict:
+        if can_counter:
+            return {"action": "counter", "why": why, "evidence": _our_evidence(po, grn), "requested_amount": claim}
+        return {"action": "escalate", "why": escalate_why}
 
     if res.get("action") == "void_invoice" and dispute["type"] == "duplicate_invoice":
         return {"action": "accept", "amount": 0.0, "why": "Supplier voids the duplicate invoice."}
@@ -83,27 +100,29 @@ def respond_to_proposal(dispute: dict, proposal: dict, rounds_done: int, po: dic
         amount = float(res.get("amount", 0))
         if amount >= claim - config.PRICE_TOLERANCE:
             return {"action": "accept", "amount": amount, "why": f"Credit of INR {amount:,.2f} covers the full claim."}
-        if can_counter:
-            return {"action": "counter", "why": f"Credit INR {amount:,.2f} is below the claim of INR {claim:,.2f}.",
-                    "evidence": _our_evidence(po, grn), "requested_amount": claim}
-        return {"action": "escalate", "why": "Partial credit offered and no rounds left."}
+        return counter_or_escalate(f"Credit INR {amount:,.2f} is below the claim of INR {claim:,.2f}.",
+                                   "Partial credit offered and no rounds left.")
 
-    # Supplier rejected the claim. Look at the evidence they gave.
+    # Supplier rejected the claim. Check the evidence it points to against our own records.
     for ev in proposal.get("evidence", []):
         if ev.get("type") == "price_notice":
-            if ev.get("sent_date", "") > po.get("po_date", ""):
-                if can_counter:
-                    return {"action": "counter",
-                            "why": f"Price notice {ev.get('notice_id')} was sent {ev.get('sent_date')}, after our "
-                                   f"PO date {po.get('po_date')}. PO prices are firm.",
-                            "evidence": _our_evidence(po, grn), "requested_amount": claim}
-                return {"action": "escalate", "why": "Supplier keeps applying a late price notice."}
-            return {"action": "withdraw", "why": f"Price notice {ev.get('notice_id')} predates our PO; the price is valid."}
+            nid = ev.get("notice_id")
+            ours = notices_received.get(nid)
+            po_date = po.get("po_date") or ""
+            if not ours:
+                return counter_or_escalate(
+                    f"We have no record of receiving price notice {nid}. PO prices are firm.",
+                    f"Supplier relies on price notice {nid}, which we have no record of receiving.")
+            received = ours.get("received_date") or ""
+            if not po_date or received > po_date:
+                return counter_or_escalate(
+                    f"Price notice {nid} reached us on {received}, after our PO date {po_date}. PO prices are firm.",
+                    "Supplier keeps applying a price notice we received after the PO.")
+            return {"action": "withdraw",
+                    "why": f"Price notice {nid} reached us on {received}, before our PO of {po_date}; the price is valid."}
 
-    if can_counter:
-        return {"action": "counter", "why": "Supplier rejected the claim; sending our receipt and PO evidence.",
-                "evidence": _our_evidence(po, grn), "requested_amount": claim}
-    return {"action": "escalate", "why": f"No agreement after {rounds_done} rounds."}
+    return counter_or_escalate("Supplier rejected the claim; sending our receipt and PO evidence.",
+                               f"No agreement after {rounds_done} rounds.")
 
 
 def _our_evidence(po: dict, grn: dict) -> list[dict]:

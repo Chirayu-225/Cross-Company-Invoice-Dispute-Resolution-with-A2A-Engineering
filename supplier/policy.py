@@ -1,4 +1,8 @@
-"""Supplier's rules for answering a dispute. Pure functions, no I/O, no LLM decisions."""
+"""Supplier's rules for answering a dispute. Pure functions, no I/O, no LLM decisions.
+
+Only the supplier's OWN records decide. What the buyer sends (PO dates, quantities received) can
+prompt a second look at those records, but its values are never taken as fact.
+"""
 from __future__ import annotations
 
 
@@ -22,8 +26,9 @@ def propose(dispute: dict, facts: dict, buyer_evidence: list[dict], round_no: in
         return _p(round_no, "reject", "none", 0.0, "not_a_duplicate", [])
 
     credit, evidence, holds = 0.0, [], []
-    buyer_po_date = next((e.get("po_date") for e in buyer_evidence if e.get("type") == "po_terms"), None)
-    order_date = facts["sales_order"].get("order_date", "")
+    # The buyer arguing "our PO came first" makes us re-check, against OUR sales order's date.
+    buyer_cites_po_terms = any(e.get("type") == "po_terms" for e in buyer_evidence)
+    order_date = facts["sales_order"].get("order_date") or ""
 
     for line in inv["lines"]:
         sku, qty, price = line["sku"], line["qty"], line["unit_price"]
@@ -33,8 +38,9 @@ def propose(dispute: dict, facts: dict, buyer_evidence: list[dict], round_no: in
         if contract is not None and price > contract + 0.5:
             notice = next((n for n in facts["notices"].get(sku, [])
                            if n["effective_date"] <= inv["invoice_date"] and n["new_price"] == price), None)
-            po_before_notice = notice and (buyer_po_date or order_date) < notice["sent_date"]
-            if notice and not (buyer_evidence and po_before_notice):
+            # No sales order on file means we cannot show the order predates the notice: keep the notice.
+            po_before_notice = bool(notice and order_date and order_date < notice["sent_date"])
+            if notice and not (buyer_cites_po_terms and po_before_notice):
                 holds.append("price_notice_applies")
                 evidence.append({"type": "price_notice", **{k: notice[k] for k in
                                  ("notice_id", "sku", "new_price", "sent_date", "effective_date")}})
@@ -70,6 +76,9 @@ def _p(round_no, position, action, amount, reason_code, evidence):
             "reason_code": reason_code, "evidence": evidence}
 
 
-def _same_lines(a, b):
-    key = lambda ls: sorted((l["sku"], l["qty"], round(l["unit_price"], 2)) for l in ls)
-    return key(a) == key(b)
+def _line_key(lines: list[dict]) -> list[tuple]:
+    return sorted((l["sku"], l["qty"], round(l["unit_price"], 2)) for l in lines)
+
+
+def _same_lines(a: list[dict], b: list[dict]) -> bool:
+    return _line_key(a) == _line_key(b)
