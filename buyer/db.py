@@ -22,7 +22,13 @@ CREATE TABLE IF NOT EXISTS goods_receipts (
 CREATE TABLE IF NOT EXISTS grn_lines (grn_number TEXT, sku TEXT, qty_received INTEGER);
 CREATE TABLE IF NOT EXISTS invoices (
   invoice_number TEXT PRIMARY KEY, supplier TEXT, po_number TEXT, invoice_date TEXT,
-  lines TEXT, total REAL, status TEXT, received_at TEXT, match_result TEXT, note TEXT
+  lines TEXT, total REAL, status TEXT, received_at TEXT, match_result TEXT, note TEXT,
+  decision TEXT, trace_id TEXT
+);
+-- Price-change notices as WE received them. The date that counts is the day a notice reached us,
+-- never the "sent" date a supplier quotes in a dispute.
+CREATE TABLE IF NOT EXISTS price_notices_received (
+  notice_id TEXT PRIMARY KEY, supplier TEXT, sku TEXT, new_price REAL, received_date TEXT
 );
 CREATE TABLE IF NOT EXISTS disputes (
   dispute_id TEXT PRIMARY KEY, invoice_number TEXT, type TEXT, status TEXT,
@@ -31,6 +37,9 @@ CREATE TABLE IF NOT EXISTS disputes (
   approver_summary TEXT, created_at TEXT, updated_at TEXT, pending_message TEXT
 );
 """
+
+# PN-07 was sent by the supplier on 2026-10-25 and logged by our procurement desk the next day.
+SEED_NOTICES = [("PN-07", SUPPLIER, "SKU-300", 1225.0, "2026-10-26")]
 
 PO_TERMS = "Clause 4.2: unit prices on this PO are firm for its full life; price notices apply to new POs only."
 
@@ -52,7 +61,7 @@ def reset() -> None:
     conn.executescript(
         "DROP TABLE IF EXISTS purchase_orders; DROP TABLE IF EXISTS po_lines; DROP TABLE IF EXISTS goods_receipts;"
         "DROP TABLE IF EXISTS grn_lines; DROP TABLE IF EXISTS invoices; DROP TABLE IF EXISTS disputes;"
-        "DROP TABLE IF EXISTS audit;"
+        "DROP TABLE IF EXISTS price_notices_received; DROP TABLE IF EXISTS audit;"
     )
     conn.executescript(SCHEMA)
     for po, date, lines, received, remarks in SEED_POS:
@@ -63,6 +72,7 @@ def reset() -> None:
         conn.execute("INSERT INTO goods_receipts VALUES (?,?,?,?)", (grn, po, date, remarks))
         for sku, qty in received:
             conn.execute("INSERT INTO grn_lines VALUES (?,?,?)", (grn, sku, qty))
+    conn.executemany("INSERT INTO price_notices_received VALUES (?,?,?,?,?)", SEED_NOTICES)
     conn.commit()
     conn.close()
 
@@ -71,8 +81,16 @@ def ensure() -> None:
     conn = connect(DB_PATH)
     exists = conn.execute("SELECT name FROM sqlite_master WHERE name='purchase_orders'").fetchone()
     # Databases created before the retry feature lack this column.
-    if exists and "pending_message" not in [c[1] for c in conn.execute("PRAGMA table_info(disputes)")]:
-        conn.execute("ALTER TABLE disputes ADD COLUMN pending_message TEXT")
+    if exists:  # upgrade databases made by earlier versions
+        if "pending_message" not in [c[1] for c in conn.execute("PRAGMA table_info(disputes)")]:
+            conn.execute("ALTER TABLE disputes ADD COLUMN pending_message TEXT")
+        inv_cols = [c[1] for c in conn.execute("PRAGMA table_info(invoices)")]
+        for col in ("decision", "trace_id"):
+            if col not in inv_cols:
+                conn.execute(f"ALTER TABLE invoices ADD COLUMN {col} TEXT")
+        if not conn.execute("SELECT name FROM sqlite_master WHERE name='price_notices_received'").fetchone():
+            conn.executescript(SCHEMA)
+            conn.executemany("INSERT OR IGNORE INTO price_notices_received VALUES (?,?,?,?,?)", SEED_NOTICES)
         conn.commit()
     conn.close()
     if not exists:
